@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <DefaultItemExcludes>$(DefaultItemExcludes);out/**</DefaultItemExcludes>
+    <!-- Override with -p:BotControllerApiPath=/path/to/BotControllerApi.dll -->
+    <BotControllerApiPath Condition="'$(BotControllerApiPath)' == ''">$(MSBuildThisFileDirectory)../lib/BotControllerApi/BotControllerApi.dll</BotControllerApiPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+    <PackageReference Include="CounterStrikeSharp.API" Version="1.0.381">
+      <PrivateAssets>all</PrivateAssets>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </PackageReference>
+    <!-- Shared capability contract shipped by BotController 0.10.3 in addons/counterstrikesharp/shared/BotControllerApi. -->
+    <Reference Include="BotControllerApi">
+      <HintPath>$(BotControllerApiPath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

@@ -1,0 +1,103 @@
+namespace BotMl;
+
+// Target tier counts for the ML bots (PLAN §4): either percentages (botml_mix "pro:10,25k:15,20k:25,avg:50") applied to
+// the number of ML bots, or absolute counts (botml_mix_counts "1,2,3,4"), which also fix the number of ML bots.
+public static class TierMix
+{
+    public static readonly string[] TierOrder = { "pro", "25k", "20k", "avg" };
+    public static readonly Dictionary<string, string> Prefixes = new()
+    {
+        ["pro"] = "[AI] Pro ", ["25k"] = "[AI] 25k ", ["20k"] = "[AI] 20k ", ["avg"] = "[AI] Avg ",
+    };
+    // Bots the learned policy is not driving (stock AI, or a learned bot handed back to stock AI).
+    public const string NativePrefix = "[AI] Stock ";
+    // Tags written by earlier plugin versions, still stripped so a hot reload never stacks two tags.
+    private static readonly string[] LegacyPrefixes = { "[PRO] ", "[25K] ", "[20K] ", "[AVG] " };
+
+    public static bool TryParsePercentages(string text, out double[] shares, out string error)
+    {
+        shares = new double[TierOrder.Length];
+        error = "";
+        foreach (string part in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var pieces = part.Split(':', StringSplitOptions.TrimEntries);
+            int tierIndex = pieces.Length == 2 ? Array.IndexOf(TierOrder, pieces[0].ToLowerInvariant()) : -1;
+            if (tierIndex < 0 || !double.TryParse(pieces[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double share) || share < 0)
+            {
+                error = $"bad mix entry '{part}'";
+                return false;
+            }
+            shares[tierIndex] = share;
+        }
+        if (shares.Sum() <= 0)
+        {
+            error = "mix shares sum to 0";
+            return false;
+        }
+        return true;
+    }
+
+    public static bool TryParseCounts(string text, out int[] counts)
+    {
+        counts = new int[TierOrder.Length];
+        var parts = text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length != TierOrder.Length) return false;
+        for (int index = 0; index < parts.Length; index++)
+            if (!int.TryParse(parts[index], out counts[index]) || counts[index] < 0) return false;
+        return true;
+    }
+
+    // Largest-remainder apportionment of botCount bots, with at least minimumPro pro bots once botCount >= 6.
+    public static int[] Apportion(double[] shares, int botCount, int minimumPro)
+    {
+        var counts = new int[shares.Length];
+        if (botCount <= 0) return counts;
+        double total = shares.Sum();
+        var remainders = new double[shares.Length];
+        for (int index = 0; index < shares.Length; index++)
+        {
+            double exact = botCount * shares[index] / total;
+            counts[index] = (int)Math.Floor(exact);
+            remainders[index] = exact - counts[index];
+        }
+        int missing = botCount - counts.Sum();
+        foreach (int index in Enumerable.Range(0, shares.Length).OrderByDescending(index => remainders[index]).ThenBy(index => index).Take(missing))
+            counts[index]++;
+        if (botCount >= 6 && counts[0] < minimumPro)
+        {
+            int needed = Math.Min(minimumPro, botCount) - counts[0];
+            for (int taken = 0; taken < needed; taken++)
+            {
+                // Take from the tier with the most bots, weakest first on ties.
+                int donor = Enumerable.Range(1, shares.Length - 1).OrderByDescending(index => counts[index]).ThenByDescending(index => index).First();
+                if (counts[donor] == 0) break;
+                counts[donor]--;
+                counts[0]++;
+            }
+        }
+        return counts;
+    }
+
+    // The tier with the largest deficit (target - current); ties go to the stronger tier. -1 when nothing is missing.
+    public static int LargestDeficit(int[] targets, int[] current)
+    {
+        int bestIndex = -1, bestDeficit = 0;
+        for (int index = 0; index < targets.Length; index++)
+        {
+            int deficit = targets[index] - current[index];
+            if (deficit > bestDeficit)
+            {
+                bestDeficit = deficit;
+                bestIndex = index;
+            }
+        }
+        return bestIndex;
+    }
+
+    public static string StripPrefix(string name)
+    {
+        foreach (string prefix in Prefixes.Values.Append(NativePrefix).Concat(LegacyPrefixes))
+            if (name.StartsWith(prefix, StringComparison.Ordinal)) return name[prefix.Length..];
+        return name;
+    }
+}
