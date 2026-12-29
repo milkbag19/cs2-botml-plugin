@@ -230,68 +230,68 @@ public sealed class BotMlPlugin : BasePlugin
             return HookResult.Continue;
         });
 
-        AddCommand("botml_status", "BotMl status", (caller, info) => Status());
-        AddCommand("botml_bots", "one line per bot: driver, alive, speed, position", (caller, info) => DescribeBots());
-        AddCommand("botml_traceprobes", "engine-vs-mesh LOS probes for the current map", (caller, info) =>
+        AddServerCommand("botml_status", "BotMl status", (caller, info) => Status());
+        AddServerCommand("botml_bots", "one line per bot: driver, alive, speed, position", (caller, info) => DescribeBots());
+        AddServerCommand("botml_traceprobes", "engine-vs-mesh LOS probes for the current map", (caller, info) =>
         {
             string probeMap = info.ArgCount > 1 ? info.GetArg(1) : currentMap;
             string maskName = info.ArgCount > 2 ? info.GetArg(2) : "solidbrush";
             foreach (var line in TraceProbes.Run(Path.Combine(ModuleDirectory, "data", $"trace_probes_{probeMap}.json"), currentMap, maskName)) Log(line);
         });
-        AddCommand("botml_ml_reload", "reload model/spec/tiers", (caller, info) => mlReloadRequested = true);
-        AddCommand("botml_debug_bot", "log per-tick features and actions of one ML bot: <slot> [ticks]", (caller, info) =>
+        AddServerCommand("botml_ml_reload", "reload model/spec/tiers", (caller, info) => mlReloadRequested = true);
+        AddServerCommand("botml_debug_bot", "log per-tick features and actions of one ML bot: <slot> [ticks]", (caller, info) =>
         {
             var bot = ml?.Find(info.ArgCount > 1 ? int.Parse(info.GetArg(1)) : -1);
             if (bot != null) bot.DebugTicksLeft = info.ArgCount > 2 ? int.Parse(info.GetArg(2)) : 64;
         });
-        AddCommand("botml_costs", "ML cost breakdown since the last report", (caller, info) => { if (ml != null) Log($"ml_cost {ml.DescribeCosts()}"); });
-        AddCommand("botml_telemetry", "per-tier telemetry now", (caller, info) =>
+        AddServerCommand("botml_costs", "ML cost breakdown since the last report", (caller, info) => { if (ml != null) Log($"ml_cost {ml.DescribeCosts()}"); });
+        AddServerCommand("botml_telemetry", "per-tier telemetry now", (caller, info) =>
         {
             if (ml == null) return;
             if (info.ArgCount > 1 && info.GetArg(1) == "reset") { ml.Telemetry.Reset(); Log("telemetry reset"); return; }
             foreach (var line in ml.Telemetry.RollWindow()) Log(line);
         });
-        AddCommand("botml_selftest", "scripted actuator test", (caller, info) => StartSelfTest());
-        AddCommand("botml_subtick_test", "sub-tick replay test on one slot", (caller, info) => StartSubtickTest(info));
-        AddCommand("botml_soak", "drive N bots with the stand-in policy", (caller, info) => StartSoak(info));
-        AddCommand("botml_soak_stop", "stop the soak", (caller, info) => StopSoak("command"));
-        AddCommand("botml_release", "release every bot", (caller, info) => ReleaseEverything("command"));
-        AddCommand("botml_keepalive", "bots-only round keeper strategy", (caller, info) =>
+        AddServerCommand("botml_selftest", "scripted actuator test", (caller, info) => StartSelfTest());
+        AddServerCommand("botml_subtick_test", "sub-tick replay test on one slot", (caller, info) => StartSubtickTest(info));
+        AddServerCommand("botml_soak", "drive N bots with the stand-in policy", (caller, info) => StartSoak(info));
+        AddServerCommand("botml_soak_stop", "stop the soak", (caller, info) => StopSoak("command"));
+        AddServerCommand("botml_release", "release every bot", (caller, info) => ReleaseEverything("command"));
+        AddServerCommand("botml_keepalive", "bots-only round keeper strategy", (caller, info) =>
         {
             if (info.ArgCount > 1) keepAliveStrategy = info.GetArg(1);
             Log($"keepalive strategy={keepAliveStrategy}");
         });
-        AddCommand("botml_roundfix", "apply a round-keeper strategy now", (caller, info) =>
+        AddServerCommand("botml_roundfix", "apply a round-keeper strategy now", (caller, info) =>
             ApplyRoundFix(info.ArgCount > 1 ? info.GetArg(1) : "firstconnected", "manual"));
-        AddCommand("botml_rules", "print game-rules flags", (caller, info) => Log(DescribeRules()));
-        AddCommand("botml_mixcfg", "exec cfg after each map start", (caller, info) =>
+        AddServerCommand("botml_rules", "print game-rules flags", (caller, info) => Log(DescribeRules()));
+        AddServerCommand("botml_mixcfg", "exec cfg after each map start", (caller, info) =>
         {
             if (info.ArgCount > 1) mixConfigName = info.GetArg(1) == "off" ? null : info.GetArg(1);
             if (info.ArgCount > 2) mixConfigDelaySeconds = float.Parse(info.GetArg(2));
             Log($"mixcfg={mixConfigName ?? "off"} delay_s={mixConfigDelaySeconds}");
         });
-        AddCommand("botml_tierstats", "per-bot combat stats", (caller, info) =>
+        AddServerCommand("botml_tierstats", "per-bot combat stats", (caller, info) =>
         {
             if (info.ArgCount > 1 && info.GetArg(1) == "reset") { tierStats.Reset(); Log("tierstats reset"); return; }
             foreach (var line in tierStats.Describe()) Log(line);
         });
-        AddCommand("botml_pin_scores", "keep bot scores at 0 so auto-difficulty never demotes them (0|1)", (caller, info) =>
+        AddServerCommand("botml_pin_scores", "keep bot scores at 0 so auto-difficulty never demotes them (0|1)", (caller, info) =>
         {
             if (info.ArgCount > 1) pinBotScores = info.GetArg(1) is "1" or "on";
             Log($"pin_scores={pinBotScores}");
         });
-        AddCommand("botml_tierdump", "log tier stats every N seconds (0 = off)", (caller, info) =>
+        AddServerCommand("botml_tierdump", "log tier stats every N seconds (0 = off)", (caller, info) =>
         {
             if (info.ArgCount > 1) tierDumpSeconds = Math.Max(0, int.Parse(info.GetArg(1)));
             Log($"tierdump every_s={tierDumpSeconds}");
         });
-        AddCommand("botml_tierprobe", "reaction probe on/off", (caller, info) =>
+        AddServerCommand("botml_tierprobe", "reaction probe on/off", (caller, info) =>
         {
             if (info.ArgCount > 1) tierProbeEnabled = info.GetArg(1) is "1" or "on";
             Log($"tierprobe={tierProbeEnabled}");
         });
-        AddCommand("botml_profiles", "BotController profile readback", (caller, info) => DescribeProfiles());
-        AddCommand("botml_loadout", "force a weapon on every bot spawn (e.g. ak47) or off", (caller, info) =>
+        AddServerCommand("botml_profiles", "BotController profile readback", (caller, info) => DescribeProfiles());
+        AddServerCommand("botml_loadout", "force a weapon on every bot spawn (e.g. ak47) or off", (caller, info) =>
         {
             if (info.ArgCount > 1) forcedLoadout = info.GetArg(1) == "off" ? null : info.GetArg(1);
             Log($"loadout={forcedLoadout ?? "off"}");
@@ -299,6 +299,14 @@ public sealed class BotMlPlugin : BasePlugin
                 foreach (var (controller, _) in GameState.AliveBots().ToList()) GiveForcedLoadout(controller.Slot);
         });
     }
+
+    // Clients can run plugin commands from their console; every BotMl command is server console (or RCON) only.
+    private void AddServerCommand(string name, string description, CommandInfo.CommandCallback handler) =>
+        AddCommand(name, description, (caller, info) =>
+        {
+            if (caller != null) return;
+            handler(caller, info);
+        });
 
     public override void OnAllPluginsLoaded(bool hotReload) => ResolveControllerApi();
 
