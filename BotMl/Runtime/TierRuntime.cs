@@ -20,6 +20,8 @@ public sealed class TierParameters
     public int CounterStrafeFailTicks;
     public double AimAnchorScale = 1;        // v2: ONNX input anchor_scale (anchored-aim sharpness multiplier)
     public double MoveIdleLogitOffset;       // v2: subtracted from the "no move key" logit before the temperature
+    public double AimSmoothingIdle = -1;     // v2: aim smoothing while no enemy is visible in view (-1 = AimSmoothing)
+    public double IntentOnLogitOffset;       // v2: added to the engage switch-on logit while an enemy is visible in view
 
     public TierParameters Clone() => (TierParameters)MemberwiseClone();
 
@@ -60,6 +62,8 @@ public sealed class TierParameters
                 CounterStrafeFailTicks = Integer("counter_strafe_fail_ticks"),
                 AimAnchorScale = Number("aim_anchor_scale"),
                 MoveIdleLogitOffset = Number("move_idle_logit_offset"),
+                AimSmoothingIdle = tier.TryGetProperty("aim_smoothing_idle", out var idleSmoothing) ? idleSmoothing.GetDouble() : -1,
+                IntentOnLogitOffset = tier.TryGetProperty("intent_on_logit_offset", out var intentOffset) ? intentOffset.GetDouble() : 0,
             };
             table[parameters.Name] = parameters;
         }
@@ -107,6 +111,8 @@ public sealed class TierRuntime
     public double Intent;
     public int AppliedMoveClass = 4;
     public bool AppliedCrouch, AppliedWalk;
+    public bool EnemyInView;   // set by Perceive from the perceived features (learn/tiers.py enemy_in_view)
+    public int SpecVersion = 1; // 2: FEATURE-SPEC v2 vectors (perception degradations are not ported, features pass through)
 
     private readonly double[] scratch = new double[64];
     private readonly double[] adjustedMoveLogits = new double[MoveClasses];
@@ -157,6 +163,39 @@ public sealed class TierRuntime
 
     // Step 2: reaction delay, then the per-life crosshair offset. Reads raw features, writes perceived (both length 87).
     public void Perceive(ReadOnlySpan<double> features, Span<double> perceived)
+    {
+        if (SpecVersion == 2)
+        {
+            for (int index = 0; index < FeatureExtractorV2.FeatureCount; index++) perceived[index] = features[index];
+            EnemyInView = false;
+            for (int slot = 0; slot < FeatureExtractorV2.EnemySlots; slot++)
+                if (features[FeatureExtractorV2.OwnBlockSize + slot * FeatureExtractorV2.EnemyBlockSize + FeatureExtractorV2.SlotVisible] > 0.5) EnemyInView = true;
+            return;
+        }
+        PerceiveFeatures(features, perceived);
+        EnemyInView = ComputeEnemyInView(perceived);
+    }
+
+    public bool PerceptionPortedTo(int specVersion) =>
+        specVersion != 2 || (Parameters.ReactionDelayTicks == 0 && Parameters.CrosshairOffsetVerticalMeanUnits == 0 &&
+                             Parameters.CrosshairOffsetVerticalSdUnits == 0 && Parameters.CrosshairOffsetHorizontalSdUnits == 0);
+
+    // learn/tiers.py enemy_in_view: a present slot with head or chest LOS whose head is inside the view frustum.
+    public static bool ComputeEnemyInView(ReadOnlySpan<double> perceived)
+    {
+        for (int slot = 0; slot < FeatureSpec.EnemySlots; slot++)
+        {
+            int slotBase = FeatureSpec.OwnBlockSize + slot * FeatureSpec.EnemyBlockSize;
+            if (!(perceived[slotBase + FeatureSpec.SlotPresent] > 0.5)) continue;
+            if (!(perceived[slotBase + FeatureSpec.SlotLosHead] > 0.5 || perceived[slotBase + FeatureSpec.SlotLosChest] > 0.5)) continue;
+            double bearing = Math.Atan2(perceived[slotBase + FeatureSpec.SlotBearingSin], perceived[slotBase + FeatureSpec.SlotBearingCos]) * 180.0 / Math.PI;
+            double elevation = perceived[slotBase + FeatureSpec.SlotElevationHead] * FeatureSpec.ElevationScaleDegrees;
+            if (Math.Abs(bearing) <= FeatureSpec.FovHalfHorizontalDegrees && Math.Abs(elevation) <= FeatureSpec.FovHalfVerticalDegrees) return true;
+        }
+        return false;
+    }
+
+    private void PerceiveFeatures(ReadOnlySpan<double> features, Span<double> perceived)
     {
         for (int index = 0; index < FeatureSpec.FeatureCount; index++) perceived[index] = features[index];
         int delay = Parameters.ReactionDelayTicks;
@@ -241,8 +280,13 @@ public sealed class TierRuntime
         var (yawNormal, pitchNormal) = BoxMuller(uniforms[9], uniforms[10]);
         yawDelta += (parameters.AimNoiseFloorDegrees + parameters.AimNoiseProportional * Math.Abs(yawDelta)) * yawNormal;
         pitchDelta += (parameters.AimNoiseFloorDegrees + parameters.AimNoiseProportional * Math.Abs(pitchDelta)) * pitchNormal;
-        yawDelta = (1.0 - parameters.AimSmoothing) * yawDelta + parameters.AimSmoothing * PreviousYaw;
-        pitchDelta = (1.0 - parameters.AimSmoothing) * pitchDelta + parameters.AimSmoothing * PreviousPitch;
+        bool idleActive = parameters.AimSmoothingIdle >= 0 && !EnemyInView;
+        double smoothing = idleActive ? parameters.AimSmoothingIdle : parameters.AimSmoothing;
+        // idle smoothing keeps a still mouse still: a sampled zero bin stays exactly zero
+        double yawSmoothing = idleActive && yawCenters[action.YawBin] == 0.0 ? 0.0 : smoothing;
+        double pitchSmoothing = idleActive && pitchCenters[action.PitchBin] == 0.0 ? 0.0 : smoothing;
+        yawDelta = (1.0 - yawSmoothing) * yawDelta + yawSmoothing * PreviousYaw;
+        pitchDelta = (1.0 - pitchSmoothing) * pitchDelta + pitchSmoothing * PreviousPitch;
         yawDelta = Math.Clamp(yawDelta, -parameters.MaxYawDegreesPerTick, parameters.MaxYawDegreesPerTick);
         pitchDelta = Math.Clamp(pitchDelta, -parameters.MaxPitchDegreesPerTick, parameters.MaxPitchDegreesPerTick);
         PreviousYaw = yawDelta;
@@ -275,7 +319,7 @@ public sealed class TierRuntime
         StrafeHoldRemaining = inHold ? StrafeHoldRemaining - 1 : 0;
         PreviousMoveClass = modelMoveClass;
 
-        double switchOn = Sigmoid(intentLogits[0] / parameters.TemperatureIntent);
+        double switchOn = Sigmoid((intentLogits[0] + (EnemyInView ? parameters.IntentOnLogitOffset : 0.0)) / parameters.TemperatureIntent);
         double switchOff = Sigmoid(intentLogits[1] / parameters.TemperatureIntent);
         Intent = Intent > 0.5 ? (uniforms[13] >= switchOff ? 1.0 : 0.0) : (uniforms[13] < switchOn ? 1.0 : 0.0);
 

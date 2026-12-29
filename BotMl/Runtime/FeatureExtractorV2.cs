@@ -1,0 +1,307 @@
+namespace BotMl.Runtime;
+
+// FEATURE-SPEC v2 (docs/FEATURE-SPEC-v2.md): a scalar port of pipeline/features_v2.py FeatureExtractorV2.
+// Only what a human perceives: enemy slots are live only while visible on screen (LOS, frustum, no smoke), otherwise
+// the last-seen or radar-spotted position with its age; sounds in 8 sectors; teammates; kill feed; smoke/fire; HUD.
+public sealed class FeatureExtractorV2
+{
+    public const int SpecVersion = 2;
+    public const int FeatureCount = 151;
+    public const int EnemySlots = 3, TeammateSlots = 2, KillFeedSlots = 2, SoundSectors = 8, SoundChannels = 3;
+    public const int OwnBlockSize = 31, EnemyBlockSize = 16;
+    public const int SoundBase = OwnBlockSize + EnemySlots * EnemyBlockSize;            // 79
+    public const int MateBase = SoundBase + SoundChannels * SoundSectors;               // 103
+    public const int AliveTeammatesIndex = MateBase + TeammateSlots * 5;                // 113
+    public const int AliveEnemiesIndex = AliveTeammatesIndex + 1;
+    public const int KillBase = AliveEnemiesIndex + 1;                                  // 115
+    public const int UtilityBase = KillBase + KillFeedSlots * 6;                        // 127
+    public const int RayBase = UtilityBase + 8;                                         // 135
+    public const int SoundMemoryTicks = 64, MemoryTicks = 512, KillFeedTicks = 512;
+    public const double FootstepMinSpeed = 135.0, SmokeRadiusUnits = 144.0, UtilityRangeUnits = 2048.0;
+    public const double FlashScaleSeconds = 5.0, MoneyScale = 16000.0, AliveTeammateScale = 4.0, AliveEnemyScale = 10.0;
+    public static readonly double[] SoundRangeUnits = { 1100.0, 2500.0, 800.0 };   // footstep, gunshot, other
+    public const int OwnFlashIndex = 29, OwnMoneyIndex = 30;
+    // enemy slot offsets
+    public const int SlotPresent = 0, SlotVisible = 1, SlotBearingSin = 2, SlotBearingCos = 3, SlotElevationHead = 4, SlotElevationChest = 5,
+        SlotDistance = 6, SlotRelVelForward = 7, SlotRelVelRight = 8, SlotRelVelUp = 9, SlotLosHead = 10, SlotLosChest = 11,
+        SlotTimeVisible = 12, SlotTimeSinceSeen = 13, SlotFromRadar = 14, SlotFacingCos = 15;
+
+    private readonly FeatureSpec spec;
+    public bool FreeForAll { get; }
+    private int? lastShotTick;
+    private readonly List<(int Tick, double Amount)> damageEvents = new();
+    private readonly Dictionary<int, int> visibleTicks = new();
+    private readonly Dictionary<int, (Vector3d Eye, int Tick, bool FromRadar)> memory = new();
+    private readonly Dictionary<int, (bool Airborne, int Clip, int Item)> previousState = new();
+    private readonly Dictionary<(int Emitter, int Channel), (int Tick, Vector3d Origin)> sounds = new();
+    private readonly List<(int Tick, bool VictimEnemy, Vector3d Origin)> killFeed = new();
+    private readonly TraceRequestHelper helper;
+
+    public FeatureExtractorV2(FeatureSpec spec, bool freeForAll)
+    {
+        this.spec = spec;
+        FreeForAll = freeForAll;
+        helper = new TraceRequestHelper(spec, freeForAll);
+    }
+
+    public void Reset()
+    {
+        lastShotTick = null;
+        damageEvents.Clear();
+        visibleTicks.Clear();
+        memory.Clear();
+        previousState.Clear();
+        sounds.Clear();
+        killFeed.Clear();
+    }
+
+    private bool IsEnemy(PlayerSnapshot own, PlayerSnapshot other) => other.PlayerId != own.PlayerId && (FreeForAll || other.Team != own.Team);
+
+    // Same traces as v1 (head and chest per alive enemy by id, then the 16 rays).
+    public void TraceRequests(TickInput tickInput, List<EnemySegment> segments, RayRequest[] rays) => helper.Extractor.TraceRequests(tickInput, segments, rays);
+
+    public static (double Bearing, double Elevation, double Distance) Egocentric(Vector3d ownEye, double ownYaw, double ownPitch, Vector3d point)
+    {
+        double offsetX = point.X - ownEye.X, offsetY = point.Y - ownEye.Y, offsetZ = point.Z - ownEye.Z;
+        double horizontal = Math.Sqrt(offsetX * offsetX + offsetY * offsetY);
+        double bearing = FeatureExtractor.WrapDegrees(Math.Atan2(offsetY, offsetX) * 180.0 / Math.PI - ownYaw);
+        double elevation = Math.Atan2(offsetZ, horizontal) * 180.0 / Math.PI + ownPitch;
+        return (bearing, elevation, Math.Sqrt(horizontal * horizontal + offsetZ * offsetZ));
+    }
+
+    public static bool SegmentHitsSphere(Vector3d start, Vector3d end, Vector3d centre, double radius)
+    {
+        double directionX = end.X - start.X, directionY = end.Y - start.Y, directionZ = end.Z - start.Z;
+        double lengthSquared = directionX * directionX + directionY * directionY + directionZ * directionZ;
+        if (lengthSquared <= 1e-9) return (start - centre).Length() <= radius;
+        double along = Math.Clamp(((centre.X - start.X) * directionX + (centre.Y - start.Y) * directionY + (centre.Z - start.Z) * directionZ) / lengthSquared, 0.0, 1.0);
+        var closest = new Vector3d(start.X + along * directionX, start.Y + along * directionY, start.Z + along * directionZ);
+        return (closest - centre).Length() <= radius;
+    }
+
+    public static int SoundSector(double bearingDegrees)
+    {
+        double shifted = (bearingDegrees + 22.5) % 360.0;
+        if (shifted < 0) shifted += 360.0;
+        return (int)Math.Floor(shifted / 45.0) % SoundSectors;
+    }
+
+    private void UpdateSounds(TickInput tickInput)
+    {
+        var own = tickInput.Own;
+        foreach (var other in tickInput.Others)
+        {
+            if (!other.Alive)
+            {
+                previousState.Remove(other.PlayerId);
+                continue;
+            }
+            bool hadPrevious = previousState.TryGetValue(other.PlayerId, out var previous);
+            var current = (other.IsAirborne, other.ClipAmmo, other.ItemDefinitionIndex);
+            previousState[other.PlayerId] = current;
+            if (!IsEnemy(own, other)) continue;
+            double speed = Math.Sqrt(other.Velocity.X * other.Velocity.X + other.Velocity.Y * other.Velocity.Y);
+            if (!other.IsAirborne && speed >= FootstepMinSpeed && !other.IsWalking && other.DuckAmount < 0.5)
+                sounds[(other.PlayerId, 0)] = (tickInput.Tick, other.Origin);
+            if (tickInput.FiredIds.Contains(other.PlayerId)) sounds[(other.PlayerId, 1)] = (tickInput.Tick, other.Origin);
+            if (hadPrevious)
+            {
+                bool jumpedOrLanded = previous.Airborne != current.IsAirborne;
+                bool reloaded = current.ItemDefinitionIndex == previous.Item && current.ClipAmmo > previous.Clip;
+                bool switched = current.ItemDefinitionIndex != previous.Item;
+                if (jumpedOrLanded || reloaded || switched) sounds[(other.PlayerId, 2)] = (tickInput.Tick, other.Origin);
+            }
+        }
+        foreach (var key in sounds.Where(pair => pair.Value.Tick <= tickInput.Tick - SoundMemoryTicks).Select(pair => pair.Key).ToList())
+            sounds.Remove(key);
+    }
+
+    public void Step(TickInput tickInput, IReadOnlyDictionary<int, (bool Head, bool Chest)> enemyLos, double[] rayHitDistances, float[] features)
+    {
+        var own = tickInput.Own;
+        int tick = tickInput.Tick;
+        if (tickInput.SpawnedIds.Contains(own.PlayerId)) Reset();
+        foreach (int spawnedId in tickInput.SpawnedIds)
+        {
+            visibleTicks.Remove(spawnedId);
+            memory.Remove(spawnedId);
+            previousState.Remove(spawnedId);
+        }
+        if (tickInput.OwnFired) lastShotTick = tick;
+        if (tickInput.OwnDamageTaken > 0) damageEvents.Add((tick, tickInput.OwnDamageTaken));
+        damageEvents.RemoveAll(entry => entry.Tick <= tick - FeatureSpec.DamageWindowTicks);
+        UpdateSounds(tickInput);
+        foreach (var death in tickInput.Deaths)
+        {
+            var victim = tickInput.Others.FirstOrDefault(other => other.PlayerId == death.Victim);
+            bool victimEnemy = victim != null && IsEnemy(own, victim);
+            killFeed.Add((tick, victimEnemy, death.Origin));
+            memory.Remove(death.Victim);
+        }
+        killFeed.RemoveAll(entry => entry.Tick <= tick - KillFeedTicks);
+        while (killFeed.Count > KillFeedSlots) killFeed.RemoveAt(0);
+
+        var ownEye = own.Eye();
+        var enemyList = tickInput.Others.Where(other => other.Alive && IsEnemy(own, other)).OrderBy(other => other.PlayerId).ToList();
+        var enemyIds = enemyList.Select(enemy => enemy.PlayerId).ToHashSet();
+        foreach (int staleId in visibleTicks.Keys.Where(id => !enemyIds.Contains(id)).ToList()) visibleTicks.Remove(staleId);
+        foreach (int staleId in memory.Where(pair => !enemyIds.Contains(pair.Key) || pair.Value.Tick <= tick - MemoryTicks).Select(pair => pair.Key).ToList())
+            memory.Remove(staleId);
+        var visible = new Dictionary<int, (bool Visible, bool Head, bool Chest)>();
+        foreach (var enemy in enemyList)
+        {
+            var (headClear, chestClear) = enemyLos[enemy.PlayerId];
+            var (bearing, elevation, _) = Egocentric(ownEye, own.Yaw, own.Pitch, enemy.Eye());
+            bool inView = Math.Abs(bearing) <= FeatureSpec.FovHalfHorizontalDegrees && Math.Abs(elevation) <= FeatureSpec.FovHalfVerticalDegrees;
+            bool smoked = tickInput.Smokes.Any(centre => SegmentHitsSphere(ownEye, enemy.Eye(), centre, SmokeRadiusUnits));
+            bool isVisible = (headClear || chestClear) && inView && !smoked;
+            visible[enemy.PlayerId] = (isVisible, headClear, chestClear);
+            visibleTicks[enemy.PlayerId] = isVisible ? (visibleTicks.TryGetValue(enemy.PlayerId, out int count) ? count : 0) + 1 : 0;
+            if (isVisible) memory[enemy.PlayerId] = (enemy.Eye(), tick, false);
+            else if (!FreeForAll && enemy.Spotted) memory[enemy.PlayerId] = (enemy.Eye(), tick, true);
+        }
+
+        Array.Clear(features);
+        double yawRadians = own.Yaw * Math.PI / 180.0;
+        double forwardX = Math.Cos(yawRadians), forwardY = Math.Sin(yawRadians);
+        double rightX = Math.Sin(yawRadians), rightY = -Math.Cos(yawRadians);
+        var ownVelocity = own.Velocity;
+        features[0] = (float)((ownVelocity.X * forwardX + ownVelocity.Y * forwardY) / FeatureSpec.VelocityScale);
+        features[1] = (float)((ownVelocity.X * rightX + ownVelocity.Y * rightY) / FeatureSpec.VelocityScale);
+        features[2] = (float)(ownVelocity.Z / FeatureSpec.VelocityScale);
+        features[3] = (float)(Math.Sqrt(ownVelocity.X * ownVelocity.X + ownVelocity.Y * ownVelocity.Y) / FeatureSpec.VelocityScale);
+        features[4] = (float)(own.Pitch / FeatureSpec.PitchScaleDegrees);
+        features[5] = (float)Math.Sin(yawRadians);
+        features[6] = (float)Math.Cos(yawRadians);
+        features[7] = (float)(own.Health / FeatureSpec.HealthScale);
+        features[8] = (float)(own.Armor / FeatureSpec.HealthScale);
+        features[9] = own.HasHelmet ? 1f : 0f;
+        features[10 + spec.WeaponClassIndex(own.ItemDefinitionIndex)] = 1f;
+        int clipSize = spec.MaxClip(own.ItemDefinitionIndex);
+        features[18] = clipSize > 0 ? (float)Math.Min((double)own.ClipAmmo / clipSize, 1.0) : 0f;
+        features[19] = (float)Math.Clamp(own.DuckAmount, 0.0, 1.0);
+        features[20] = own.IsWalking ? 1f : 0f;
+        features[21] = own.IsAirborne ? 1f : 0f;
+        features[22] = own.IsScoped ? 1f : 0f;
+        int ticksSinceShot = lastShotTick == null ? FeatureSpec.ShotCapTicks : Math.Min(tick - lastShotTick.Value, FeatureSpec.ShotCapTicks);
+        features[23] = (float)((double)ticksSinceShot / FeatureSpec.ShotCapTicks);
+        features[24] = (float)((double)Math.Min(Math.Max(own.ShotsFired, 0), FeatureSpec.RecoilCapShots) / FeatureSpec.RecoilCapShots);
+        double damageSum = 0;
+        foreach (var entry in damageEvents) damageSum += entry.Amount;
+        features[25] = (float)Math.Min(damageSum / FeatureSpec.DamageScale, 1.0);
+        features[26] = (float)(own.Origin.X / FeatureSpec.PositionScale);
+        features[27] = (float)(own.Origin.Y / FeatureSpec.PositionScale);
+        features[28] = (float)(own.Origin.Z / FeatureSpec.PositionScale);
+        features[OwnFlashIndex] = (float)Math.Min(Math.Max(own.FlashDuration, 0.0) / FlashScaleSeconds, 1.0);
+        features[OwnMoneyIndex] = (float)Math.Min(Math.Max(own.Money, 0.0) / MoneyScale, 1.0);
+
+        var enemiesById = enemyList.ToDictionary(enemy => enemy.PlayerId);
+        var seenNow = visible.Where(pair => pair.Value.Visible).Select(pair => pair.Key)
+            .OrderBy(id => (enemiesById[id].Eye() - ownEye).Length()).ThenBy(id => id).ToList();
+        var remembered = memory.Keys.Where(id => !(visible.TryGetValue(id, out var state) && state.Visible))
+            .OrderBy(id => tick - memory[id].Tick).ThenBy(id => id).ToList();
+        var slots = seenNow.Concat(remembered).Take(EnemySlots).ToList();
+        for (int slot = 0; slot < slots.Count; slot++)
+        {
+            int enemyId = slots[slot];
+            int slotBase = OwnBlockSize + slot * EnemyBlockSize;
+            features[slotBase + SlotPresent] = 1f;
+            double bearing, elevationHead, elevationChest, distance;
+            if (seenNow.Contains(enemyId))
+            {
+                var enemy = enemiesById[enemyId];
+                var offset = enemy.Eye() - ownEye;
+                (bearing, elevationHead, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, enemy.Eye());
+                (_, elevationChest, _) = Egocentric(ownEye, own.Yaw, own.Pitch, enemy.Chest());
+                double relativeX = enemy.Velocity.X - ownVelocity.X, relativeY = enemy.Velocity.Y - ownVelocity.Y, relativeZ = enemy.Velocity.Z - ownVelocity.Z;
+                double facing = FeatureExtractor.WrapDegrees(Math.Atan2(-offset.Y, -offset.X) * 180.0 / Math.PI - enemy.Yaw) * Math.PI / 180.0;
+                features[slotBase + SlotVisible] = 1f;
+                features[slotBase + SlotRelVelForward] = (float)((relativeX * forwardX + relativeY * forwardY) / FeatureSpec.VelocityScale);
+                features[slotBase + SlotRelVelRight] = (float)((relativeX * rightX + relativeY * rightY) / FeatureSpec.VelocityScale);
+                features[slotBase + SlotRelVelUp] = (float)(relativeZ / FeatureSpec.VelocityScale);
+                features[slotBase + SlotLosHead] = visible[enemyId].Head ? 1f : 0f;
+                features[slotBase + SlotLosChest] = visible[enemyId].Chest ? 1f : 0f;
+                features[slotBase + SlotTimeVisible] = (float)((double)Math.Min(visibleTicks[enemyId], FeatureSpec.VisibleCapTicks) / FeatureSpec.VisibleCapTicks);
+                features[slotBase + SlotFacingCos] = (float)Math.Cos(facing);
+            }
+            else
+            {
+                var (rememberedEye, seenTick, fromRadar) = memory[enemyId];
+                (bearing, elevationHead, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, rememberedEye);
+                (_, elevationChest, _) = Egocentric(ownEye, own.Yaw, own.Pitch, new Vector3d(rememberedEye.X, rememberedEye.Y, rememberedEye.Z - FeatureSpec.ChestBelowEye));
+                features[slotBase + SlotTimeSinceSeen] = (float)((double)Math.Min(tick - seenTick, MemoryTicks) / MemoryTicks);
+                features[slotBase + SlotFromRadar] = fromRadar ? 1f : 0f;
+            }
+            features[slotBase + SlotBearingSin] = (float)Math.Sin(bearing * Math.PI / 180.0);
+            features[slotBase + SlotBearingCos] = (float)Math.Cos(bearing * Math.PI / 180.0);
+            features[slotBase + SlotElevationHead] = (float)Math.Clamp(elevationHead / FeatureSpec.ElevationScaleDegrees, -FeatureSpec.ElevationClip, FeatureSpec.ElevationClip);
+            features[slotBase + SlotElevationChest] = (float)Math.Clamp(elevationChest / FeatureSpec.ElevationScaleDegrees, -FeatureSpec.ElevationClip, FeatureSpec.ElevationClip);
+            features[slotBase + SlotDistance] = (float)Math.Min(distance / FeatureSpec.DistanceScale, FeatureSpec.DistanceClip);
+        }
+
+        var loudness = new double[SoundChannels * SoundSectors];
+        foreach (var ((_, channel), (soundTick, origin)) in sounds)
+        {
+            double channelRange = SoundRangeUnits[channel];
+            var (bearing, _, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, new Vector3d(origin.X, origin.Y, origin.Z + FeatureSpec.EyeHeightStanding));
+            if (distance >= channelRange) continue;
+            double value = (1.0 - (double)(tick - soundTick) / SoundMemoryTicks) * (1.0 - distance / channelRange);
+            int index = channel * SoundSectors + SoundSector(bearing);
+            loudness[index] = Math.Max(loudness[index], value);
+        }
+        for (int index = 0; index < loudness.Length; index++) features[SoundBase + index] = (float)loudness[index];
+
+        var teammates = FreeForAll ? new List<PlayerSnapshot>() : tickInput.Others
+            .Where(other => other.Alive && other.PlayerId != own.PlayerId && other.Team == own.Team)
+            .OrderBy(other => (other.Eye() - ownEye).Length()).ThenBy(other => other.PlayerId).ToList();
+        for (int slot = 0; slot < Math.Min(TeammateSlots, teammates.Count); slot++)
+        {
+            var (bearing, _, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, teammates[slot].Eye());
+            int slotBase = MateBase + slot * 5;
+            features[slotBase] = 1f;
+            features[slotBase + 1] = (float)Math.Sin(bearing * Math.PI / 180.0);
+            features[slotBase + 2] = (float)Math.Cos(bearing * Math.PI / 180.0);
+            features[slotBase + 3] = (float)Math.Min(distance / FeatureSpec.DistanceScale, FeatureSpec.DistanceClip);
+            features[slotBase + 4] = (float)FeatureExtractor.HealthBucket(teammates[slot].Health);
+        }
+        features[AliveTeammatesIndex] = (float)(teammates.Count / AliveTeammateScale);
+        features[AliveEnemiesIndex] = (float)Math.Min(enemyList.Count / AliveEnemyScale, 1.5);
+
+        for (int slot = 0; slot < killFeed.Count; slot++)
+        {
+            var (killTick, victimEnemy, victimOrigin) = killFeed[killFeed.Count - 1 - slot];
+            var (bearing, _, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, new Vector3d(victimOrigin.X, victimOrigin.Y, victimOrigin.Z + FeatureSpec.EyeHeightStanding));
+            int slotBase = KillBase + slot * 6;
+            features[slotBase] = 1f;
+            features[slotBase + 1] = (float)((double)(tick - killTick) / KillFeedTicks);
+            features[slotBase + 2] = victimEnemy ? 1f : 0f;
+            features[slotBase + 3] = (float)Math.Sin(bearing * Math.PI / 180.0);
+            features[slotBase + 4] = (float)Math.Cos(bearing * Math.PI / 180.0);
+            features[slotBase + 5] = (float)Math.Min(distance / FeatureSpec.DistanceScale, FeatureSpec.DistanceClip);
+        }
+
+        for (int group = 0; group < 2; group++)
+        {
+            var centres = group == 0 ? tickInput.Smokes : tickInput.Fires;
+            if (centres.Count == 0) continue;
+            var nearest = centres.OrderBy(centre => (centre - ownEye).Length()).First();
+            var (bearing, _, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, nearest);
+            if (distance > UtilityRangeUnits) continue;
+            int groupBase = UtilityBase + group * 4;
+            features[groupBase] = 1f;
+            features[groupBase + 1] = (float)Math.Sin(bearing * Math.PI / 180.0);
+            features[groupBase + 2] = (float)Math.Cos(bearing * Math.PI / 180.0);
+            features[groupBase + 3] = (float)Math.Min(distance / FeatureSpec.DistanceScale, FeatureSpec.DistanceClip);
+        }
+
+        for (int rayIndex = 0; rayIndex < FeatureSpec.RayCount; rayIndex++)
+            features[RayBase + rayIndex] = (float)(Math.Min(rayHitDistances[rayIndex], FeatureSpec.RayMaxDistance) / FeatureSpec.RayMaxDistance);
+    }
+
+    // Reuses the v1 extractor for the identical trace requests.
+    private sealed class TraceRequestHelper
+    {
+        public readonly FeatureExtractor Extractor;
+        public TraceRequestHelper(FeatureSpec spec, bool freeForAll) => Extractor = new FeatureExtractor(spec, freeForAll);
+    }
+}

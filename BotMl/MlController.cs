@@ -20,10 +20,11 @@ public sealed class ManagedBot
     public string DegradedReason = "";
     public TierRuntime? Tier;
     public FeatureExtractor? Extractor;
+    public FeatureExtractorV2? ExtractorV2;
     public readonly float[] Hidden = new float[PolicyModel.HiddenLayers * PolicyModel.HiddenSize];
-    public readonly float[] Features = new float[FeatureSpec.FeatureCount];
-    public readonly double[] RawFeatures = new double[FeatureSpec.FeatureCount];
-    public readonly double[] Perceived = new double[FeatureSpec.FeatureCount];
+    public readonly float[] Features = new float[FeatureExtractorV2.FeatureCount];
+    public readonly double[] RawFeatures = new double[FeatureExtractorV2.FeatureCount];
+    public readonly double[] Perceived = new double[FeatureExtractorV2.FeatureCount];
     public readonly int[] SlotEnemyIds = new int[FeatureSpec.EnemySlots];
     public readonly double[] RayDistances = new double[FeatureSpec.RayCount];
     public int RayTicks;
@@ -33,6 +34,9 @@ public sealed class ManagedBot
     public bool FiredSinceTick;
     public double DamageSinceTick;
     public float CommandedYaw = float.NaN, CommandedPitch = float.NaN;
+    // Scenario start (rig only): the next action is applied relative to this view instead of the pawn's eye angles,
+    // because a teleport does not move the view BotController holds for the bot.
+    public float ViewOverrideYaw = float.NaN, ViewOverridePitch = float.NaN;
     public int ControlledTicks;
     public double ForwardEyeRay = FeatureSpec.RayMaxDistance;
     public bool EnemyInView;
@@ -50,6 +54,20 @@ public sealed class ManagedBot
 public sealed class MlController : IDisposable
 {
     public const string ExpectedModelSha256 = "e1b2c1430744d922d15675e7d961b3fa7e7641dfb7290d543ca6bcac8ffd69e3";
+    // Pinned model files by name (botml_model): v2 = FEATURE-SPEC v1 inputs (the default), v3 = FEATURE-SPEC v2 (rig only).
+    public static readonly Dictionary<string, (string Sha256, int SpecVersion)> KnownModels = new()
+    {
+        ["v2"] = (ExpectedModelSha256, 1),
+        ["v3"] = ("c99b60e36836860c63ec55d4c5d4678ff083e019397e53cfc5d0009078fb1ddd", 2),
+        ["v4"] = ("e6d41375aa170676118b85a2ea752fa080149d0680e6c9e050b5d7589e171dce", 2),   // v3 + DART view perturbation
+    };
+    public string ModelName { get; set; } = "v2";
+    public int SpecVersion { get; private set; } = 1;
+    public int FeatureCount => SpecVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
+    // v2 inputs gathered from game events during the tick (cleared after extraction)
+    private readonly List<int> firedUserIds = new();
+    private readonly List<(int Attacker, int Victim, Vector3d Origin, bool Headshot)> deathEvents = new();
+    private readonly Dictionary<int, Vector3d> activeSmokes = new(), activeFires = new();
     private const double TickCostLimitMilliseconds = 2.0;
     private const int TickCostLimitRun = 64;
     private const int ReadbackSampleTicks = 128;
@@ -164,17 +182,19 @@ public sealed class MlController : IDisposable
             InstallNativeResolver();
             string dataDirectory = Path.Combine(moduleDirectory, "data");
             Spec = FeatureSpec.Load(Path.Combine(dataDirectory, "features_v1.json"));
-            tierTable = TierParameters.LoadTable(Path.Combine(dataDirectory, "tiers_v2.json"), out string tierVersion);
+            if (!KnownModels.TryGetValue(ModelName, out var known)) throw new InvalidDataException($"unknown botml_model {ModelName}");
+            SpecVersion = known.SpecVersion;
+            tierTable = TierParameters.LoadTable(Path.Combine(dataDirectory, $"tiers_{ModelName}.json"), out string tierVersion);
             TierTableVersion = tierVersion;
-            (yawCenters, pitchCenters) = AngleBins.Load(Path.Combine(dataDirectory, "bins_v2.json"));
+            (yawCenters, pitchCenters) = AngleBins.Load(Path.Combine(dataDirectory, $"bins_{ModelName}.json"));
             if (yawCenters.Length != TierRuntime.YawBins || pitchCenters.Length != TierRuntime.PitchBins)
                 throw new InvalidDataException($"bins yaw {yawCenters.Length} pitch {pitchCenters.Length}");
-            Model = new PolicyModel(Path.Combine(dataDirectory, "policy_v2.onnx"), ExpectedModelSha256, intraOpThreads);
+            Model = new PolicyModel(Path.Combine(dataDirectory, $"policy_{ModelName}.onnx"), known.Sha256, intraOpThreads, FeatureCount);
             IntraOpThreads = Model.IntraOpThreads;
             AsyncInference = asyncInference;
             if (asyncInference) worker = new InferenceWorker(Model);
             LoadError = "";
-            log.Write($"ml model loaded sha256={Model.Sha256} tiers={TierTableVersion} threads={IntraOpThreads} async={AsyncInference} {Model.DescribeGraph()}");
+            log.Write($"ml model loaded name={ModelName} feature_spec=v{SpecVersion} sha256={Model.Sha256} tiers={TierTableVersion} threads={IntraOpThreads} async={AsyncInference} {Model.DescribeGraph()}");
             foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl)) bot.PendingReset = true;
             return true;
         }
@@ -224,8 +244,11 @@ public sealed class MlController : IDisposable
         var parameters = tierTable![TierMix.TierOrder[tierIndex]].Clone();
         // P5 experiment hook: scale the movement temperature (1.0 = the calibrated tier table).
         parameters.TemperatureMove *= MoveTemperatureScale;
-        bot.Tier = new TierRuntime(parameters, yawCenters, pitchCenters);
+        bot.Tier = new TierRuntime(parameters, yawCenters, pitchCenters) { SpecVersion = SpecVersion };
+        if (!bot.Tier.PerceptionPortedTo(SpecVersion))
+            log.Write($"tier {parameters.Name}: reaction delay / crosshair offset are not ported to feature spec v2; slot {bot.Slot} runs without them");
         bot.Extractor = new FeatureExtractor(Spec!, FreeForAll);
+        bot.ExtractorV2 = SpecVersion == 2 ? new FeatureExtractorV2(Spec!, FreeForAll) : null;
         bot.PendingReset = true;
         Telemetry.Track(bot.Slot, bot.TierName);
     }
@@ -265,6 +288,14 @@ public sealed class MlController : IDisposable
     {
         if (BotsBySlot.TryGetValue(slot, out var bot)) bot.FiredSinceTick = true;
     }
+
+    // v2 inputs: every player's shots (sounds), deaths (kill feed), smoke and fire volumes.
+    public void OnAnyFire(int userId) => firedUserIds.Add(userId);
+    public void OnDeathEvent(int attackerUserId, int victimUserId, Vector3d victimOrigin, bool headshot) =>
+        deathEvents.Add((attackerUserId, victimUserId, victimOrigin, headshot));
+    public void OnSmoke(int entityId, Vector3d centre, bool started) { if (started) activeSmokes[entityId] = centre; else activeSmokes.Remove(entityId); }
+    public void OnFireVolume(int entityId, Vector3d centre, bool started) { if (started) activeFires[entityId] = centre; else activeFires.Remove(entityId); }
+    public void ClearVolumes() { activeSmokes.Clear(); activeFires.Clear(); }
 
     public void OnDamage(int victimSlot, double damage)
     {
@@ -366,6 +397,8 @@ public sealed class MlController : IDisposable
             bot.DamageSinceTick = 0;
         }
         spawnEventUserIds.Clear();
+        firedUserIds.Clear();
+        deathEvents.Clear();
         spawnedIds.Clear();
 
         double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
@@ -475,7 +508,7 @@ public sealed class MlController : IDisposable
             if (!controller.IsValid || controller.IsHLTV || controller.TeamNum < 2) continue;
             int userId = controller.UserId ?? (1000 + controller.Slot);
             var pawn = controller.PlayerPawn.Value;
-            var snapshot = new PlayerSnapshot { PlayerId = userId, Team = controller.TeamNum };
+            var snapshot = new PlayerSnapshot { PlayerId = userId, Team = controller.TeamNum, Money = controller.InGameMoneyServices?.Account ?? 0 };
             bool alive = pawn != null && pawn.IsValid && pawn.LifeState == (byte)LifeState_t.LIFE_ALIVE && pawn.Health > 0;
             snapshot.Alive = alive;
             if (alive) ReadPawn(pawn!, snapshot);
@@ -507,6 +540,8 @@ public sealed class MlController : IDisposable
         snapshot.IsAirborne = !pawn.GroundEntity.IsValid;
         snapshot.IsScoped = pawn.IsScoped;
         snapshot.ShotsFired = pawn.ShotsFired;
+        snapshot.FlashDuration = pawn.FlashDuration;
+        snapshot.Spotted = pawn.EntitySpottedState.Spotted;
         var weapon = pawn.WeaponServices?.ActiveWeapon.Value;
         if (weapon != null && weapon.IsValid)
         {
@@ -540,6 +575,13 @@ public sealed class MlController : IDisposable
             OwnFired = bot.FiredSinceTick,
             OwnDamageTaken = bot.DamageSinceTick,
         };
+        if (SpecVersion == 2)
+        {
+            tickInput.FiredIds = firedUserIds;
+            tickInput.Deaths = deathEvents;
+            tickInput.Smokes = activeSmokes.Values.ToList();
+            tickInput.Fires = activeFires.Values.ToList();
+        }
         extractor.TraceRequests(tickInput, segments, rays);
         enemyLos.Clear();
         foreach (var segment in segments)
@@ -572,8 +614,9 @@ public sealed class MlController : IDisposable
         }
         bot.RayTicks++;
         var rayDistances = bot.RayDistances;
-        extractor.Step(tickInput, enemyLos, rayDistances, bot.Features, bot.SlotEnemyIds);
-        for (int index = 0; index < FeatureSpec.FeatureCount; index++) bot.RawFeatures[index] = bot.Features[index];
+        if (SpecVersion == 2) bot.ExtractorV2!.Step(tickInput, enemyLos, rayDistances, bot.Features);
+        else extractor.Step(tickInput, enemyLos, rayDistances, bot.Features, bot.SlotEnemyIds);
+        for (int index = 0; index < FeatureCount; index++) bot.RawFeatures[index] = bot.Features[index];
         bot.Tier!.Perceive(bot.RawFeatures, bot.Perceived);
         bot.ForwardEyeRay = rayDistances[0];
         ObserveVisibility(bot, own);
@@ -585,14 +628,23 @@ public sealed class MlController : IDisposable
         bool inView = false;
         double onsetError = double.NaN;
         bool nearEnemy = false, hiddenAligned = false;
+        bool specTwo = SpecVersion == 2;
+        int ownBlock = specTwo ? FeatureExtractorV2.OwnBlockSize : FeatureSpec.OwnBlockSize;
+        int slotSize = specTwo ? FeatureExtractorV2.EnemyBlockSize : FeatureSpec.EnemyBlockSize;
+        int bearingSinOffset = specTwo ? FeatureExtractorV2.SlotBearingSin : FeatureSpec.SlotBearingSin;
+        int bearingCosOffset = specTwo ? FeatureExtractorV2.SlotBearingCos : FeatureSpec.SlotBearingCos;
+        int elevationOffset = specTwo ? FeatureExtractorV2.SlotElevationHead : FeatureSpec.SlotElevationHead;
+        int distanceOffset = specTwo ? FeatureExtractorV2.SlotDistance : FeatureSpec.SlotDistance;
+        int losHeadOffset = specTwo ? FeatureExtractorV2.SlotLosHead : FeatureSpec.SlotLosHead;
+        int losChestOffset = specTwo ? FeatureExtractorV2.SlotLosChest : FeatureSpec.SlotLosChest;
         for (int slot = 0; slot < FeatureSpec.EnemySlots; slot++)
         {
-            int slotBase = FeatureSpec.OwnBlockSize + slot * FeatureSpec.EnemyBlockSize;
-            if (bot.Features[slotBase + FeatureSpec.SlotPresent] < 0.5f) break;
-            double bearing = Math.Atan2(bot.Features[slotBase + FeatureSpec.SlotBearingSin], bot.Features[slotBase + FeatureSpec.SlotBearingCos]) * 180.0 / Math.PI;
-            double elevation = bot.Features[slotBase + FeatureSpec.SlotElevationHead] * FeatureSpec.ElevationScaleDegrees;
-            bool los = bot.Features[slotBase + FeatureSpec.SlotLosHead] > 0.5f || bot.Features[slotBase + FeatureSpec.SlotLosChest] > 0.5f;
-            double distance = bot.Features[slotBase + FeatureSpec.SlotDistance] * FeatureSpec.DistanceScale;
+            int slotBase = ownBlock + slot * slotSize;
+            if (bot.Features[slotBase] < 0.5f) break;
+            double bearing = Math.Atan2(bot.Features[slotBase + bearingSinOffset], bot.Features[slotBase + bearingCosOffset]) * 180.0 / Math.PI;
+            double elevation = bot.Features[slotBase + elevationOffset] * FeatureSpec.ElevationScaleDegrees;
+            bool los = bot.Features[slotBase + losHeadOffset] > 0.5f || bot.Features[slotBase + losChestOffset] > 0.5f;
+            double distance = bot.Features[slotBase + distanceOffset] * FeatureSpec.DistanceScale;
             double crosshairError = Math.Sqrt(bearing * bearing + elevation * elevation);
             if (los && Math.Abs(bearing) <= FeatureSpec.FovHalfHorizontalDegrees && Math.Abs(elevation) <= FeatureSpec.FovHalfVerticalDegrees && !inView)
             {
@@ -630,8 +682,8 @@ public sealed class MlController : IDisposable
         {
             var bot = bots[botIndex];
             job.BotKeys.Add((bot.Slot, bot.LifeSerial));
-            for (int index = 0; index < FeatureSpec.FeatureCount; index++)
-                job.Features[botIndex * FeatureSpec.FeatureCount + index] = (float)bot.Perceived[index];
+            for (int index = 0; index < FeatureCount; index++)
+                job.Features[botIndex * FeatureCount + index] = (float)bot.Perceived[index];
             job.MapIds[botIndex] = MapId;
             job.Intent[botIndex] = (float)bot.Tier!.Intent;
             bot.Tier.FillPreviousAction(job.PreviousAction.AsSpan(botIndex * PolicyModel.PreviousActionSize, PolicyModel.PreviousActionSize));
@@ -688,8 +740,15 @@ public sealed class MlController : IDisposable
             if (bot.ControlledTicks == 0 && serverTick % 320 == 0) log.Write($"ml lock failed slot={bot.Slot}");
             return;
         }
-        float yaw = (float)FeatureExtractor.WrapDegrees(own.Yaw + action.DeltaYaw);
-        float pitch = (float)Math.Clamp(own.Pitch + action.DeltaPitch, -89.0, 89.0);
+        double baseYaw = own.Yaw, basePitch = own.Pitch;
+        if (!float.IsNaN(bot.ViewOverrideYaw))
+        {
+            baseYaw = bot.ViewOverrideYaw;
+            basePitch = bot.ViewOverridePitch;
+            bot.ViewOverrideYaw = bot.ViewOverridePitch = float.NaN;
+        }
+        float yaw = (float)FeatureExtractor.WrapDegrees(baseYaw + action.DeltaYaw);
+        float pitch = (float)Math.Clamp(basePitch + action.DeltaPitch, -89.0, 89.0);
         int forward = action.MoveClass / 3 - 1, left = action.MoveClass % 3 - 1;
         ulong buttons = 0;
         if (action.Fire) buttons |= InputButtons.Attack;
@@ -762,6 +821,7 @@ public sealed class MlController : IDisposable
         foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl))
         {
             bot.Extractor = new FeatureExtractor(Spec!, freeForAll);
+            bot.ExtractorV2 = SpecVersion == 2 ? new FeatureExtractorV2(Spec!, freeForAll) : null;
             bot.PendingReset = true;
         }
     }

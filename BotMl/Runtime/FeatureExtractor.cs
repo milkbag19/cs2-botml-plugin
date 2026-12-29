@@ -28,6 +28,9 @@ public sealed class PlayerSnapshot
     public int ShotsFired;
     public int ItemDefinitionIndex = -1;
     public int ClipAmmo;
+    public double FlashDuration;   // v2: seconds of flash left (own HUD)
+    public double Money;           // v2
+    public bool Spotted;           // v2: spotted on the opposing team's radar (m_bSpotted)
 
     public static double EyeHeight(double duckAmount) =>
         FeatureSpec.EyeHeightStanding - FeatureSpec.EyeHeightDuckDrop * Math.Clamp(duckAmount, 0.0, 1.0);
@@ -51,6 +54,10 @@ public sealed class TickInput
     public List<int> SpawnedIds = new();
     public bool OwnFired;
     public double OwnDamageTaken;
+    public List<int> FiredIds = new();                                                       // v2: weapon_fire this tick
+    public List<(int Attacker, int Victim, Vector3d Origin, bool Headshot)> Deaths = new();   // v2: player_death this tick
+    public List<Vector3d> Smokes = new();                                                    // v2: active smoke centres
+    public List<Vector3d> Fires = new();                                                     // v2: active molotov centres
 }
 
 public struct EnemySegment

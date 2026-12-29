@@ -43,7 +43,7 @@ namespace BotMl;
 public sealed class BotMlPlugin : BasePlugin
 {
     public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.3.0";
+    public override string ModuleVersion => "0.3.1";
     public override string ModuleAuthor => "cs2-botml";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
@@ -90,6 +90,9 @@ public sealed class BotMlPlugin : BasePlugin
 
     // ---- P4 learned runtime ----
     public FakeConVar<int> MlEnabledCvar = new("botml_ml", "learned-bot control on (1) or off (0)", 1);
+    public FakeConVar<string> ModelCvar = new("botml_model", "policy files to load: v2 (feature spec v1, default) or v3 (feature spec v2, human-perception inputs; rig only)", "v2");
+    public FakeConVar<int> ScenarioEnableCvar = new("botml_scenario_enable", "private rig only: allow the demo-scenario evaluation commands (needs sv_lan 1)", 0);
+    private ScenarioRunner? scenario;
     public FakeConVar<string> MixCvar = new("botml_mix", "tier shares of the ML bots, e.g. pro:10,25k:15,20k:25,avg:50", "pro:10,25k:15,20k:25,avg:50");
     public FakeConVar<string> MixCountsCvar = new("botml_mix_counts", "absolute ML bot counts pro,25k,20k,avg (empty = use botml_mix)", "");
     public FakeConVar<int> MlQuotaCvar = new("botml_ml_quota", "ML bots when botml_mix is used (-1 = every bot)", -1);
@@ -171,8 +174,10 @@ public sealed class BotMlPlugin : BasePlugin
         RegisterEventHandler<EventWeaponFire>((gameEvent, _) =>
         {
             var shooter = gameEvent.Userid;
+            if (shooter != null && shooter.IsValid && shooter.UserId is int shooterUserId) ml?.OnAnyFire(shooterUserId);
             if (shooter == null || !shooter.IsValid || !shooter.IsBot) return HookResult.Continue;
             weaponFireEvents++;
+            scenario?.OnFire(shooter.Slot);
             selfTest?.OnWeaponFire(shooter.Slot);
             tierStats.OnWeaponFire(shooter);
             if (ml != null)
@@ -207,6 +212,8 @@ public sealed class BotMlPlugin : BasePlugin
             tierStats.OnHurt(gameEvent.Attacker, gameEvent.Userid, gameEvent.DmgHealth);
             var hurtVictim = gameEvent.Userid;
             var hurtAttacker = gameEvent.Attacker;
+            if (scenario?.Running == true && hurtVictim != null && hurtVictim.IsValid)
+                scenario.OnHurt(hurtAttacker != null && hurtAttacker.IsValid ? hurtAttacker.Slot : -1, hurtVictim.Slot, gameEvent.DmgHealth);
             if (ml != null && hurtVictim != null && hurtVictim.IsValid) ml.OnDamage(hurtVictim.Slot, gameEvent.DmgHealth);
             if (ml != null && hurtAttacker != null && hurtAttacker.IsValid && hurtAttacker != hurtVictim) ml.Telemetry.OnHit(hurtAttacker.Slot, gameEvent.DmgHealth);
             return HookResult.Continue;
@@ -216,6 +223,15 @@ public sealed class BotMlPlugin : BasePlugin
             var victim = gameEvent.Userid;
             var attacker = gameEvent.Attacker;
             tierStats.OnDeath(attacker, victim, gameEvent.Headshot, gameEvent.Weapon);
+            if (ml != null && victim != null && victim.IsValid && victim.UserId is int victimUserId)
+            {
+                var victimOrigin = victim.PlayerPawn.Value?.AbsOrigin;
+                int attackerUserId = attacker != null && attacker.IsValid && attacker.UserId is int attackerId ? attackerId : -1;
+                if (victimOrigin != null)
+                    ml.OnDeathEvent(attackerUserId, victimUserId, new BotMl.Runtime.Vector3d(victimOrigin.X, victimOrigin.Y, victimOrigin.Z), gameEvent.Headshot);
+            }
+            if (scenario?.Running == true && victim != null && victim.IsValid)
+                scenario.OnDeath(attacker != null && attacker.IsValid ? attacker.Slot : -1, victim.Slot, gameEvent.Headshot);
             if (victim != null && soakSlots.Contains(victim.Slot)) soakControlledDeaths++;
             else if (victim != null && victim.IsBot) soakNativeDeaths++;
             if (attacker != null && attacker != victim && soakSlots.Contains(attacker.Slot)) soakControlledKills++;
@@ -230,7 +246,26 @@ public sealed class BotMlPlugin : BasePlugin
             return HookResult.Continue;
         });
 
+        RegisterEventHandler<EventSmokegrenadeDetonate>((gameEvent, _) => { ml?.OnSmoke(gameEvent.Entityid, new BotMl.Runtime.Vector3d(gameEvent.X, gameEvent.Y, gameEvent.Z), true); return HookResult.Continue; });
+        RegisterEventHandler<EventSmokegrenadeExpired>((gameEvent, _) => { ml?.OnSmoke(gameEvent.Entityid, default, false); return HookResult.Continue; });
+        RegisterEventHandler<EventInfernoStartburn>((gameEvent, _) => { ml?.OnFireVolume(gameEvent.Entityid, new BotMl.Runtime.Vector3d(gameEvent.X, gameEvent.Y, gameEvent.Z), true); return HookResult.Continue; });
+        RegisterEventHandler<EventInfernoExpire>((gameEvent, _) => { ml?.OnFireVolume(gameEvent.Entityid, default, false); return HookResult.Continue; });
+
         AddServerCommand("botml_status", "BotMl status", (caller, info) => Status());
+        AddServerCommand("botml_scenario_load", "private rig: load a demo scenario JSON (path, or a name under scenarios/)", (caller, info) =>
+        {
+            if (!ScenarioAllowed(out string reason)) { Log($"scn_refused {reason}"); return; }
+            string argument = info.ArgCount > 1 ? info.GetArg(1) : "";
+            string path = File.Exists(argument) ? argument : Path.Combine(ModuleDirectory, "scenarios", argument.EndsWith(".json") ? argument : argument + ".json");
+            try { Log($"scn_load {scenario!.Load(path)}"); }
+            catch (Exception error) { Log($"scn_load_failed {path}: {error.GetType().Name}: {error.Message}"); }
+        });
+        AddServerCommand("botml_scenario_start", "private rig: start the loaded demo scenario", (caller, info) =>
+        {
+            if (!ScenarioAllowed(out string reason)) { Log($"scn_refused {reason}"); return; }
+            Log($"scn_start_request {scenario!.Start()}");
+        });
+        AddServerCommand("botml_scenario_stop", "private rig: stop the running demo scenario", (caller, info) => scenario?.Finish("stopped"));
         AddServerCommand("botml_bots", "one line per bot: driver, alive, speed, position", (caller, info) => DescribeBots());
         AddServerCommand("botml_traceprobes", "engine-vs-mesh LOS probes for the current map", (caller, info) =>
         {
@@ -348,6 +383,30 @@ public sealed class BotMlPlugin : BasePlugin
 
     private void Log(string message) => log?.Write(message);
 
+    // Scenario start: a bots-only competitive round can sit in freeze/restart; clear it the way the keeper does.
+    private string PrepareLiveRound()
+    {
+        var rules = GameRules();
+        if (rules != null && (rules.FreezePeriod || rules.GameRestart || rules.WarmupPeriod))
+        {
+            if (rules.WarmupPeriod) Server.ExecuteCommand("mp_warmup_end");
+            ApplyRoundFix("flags", "scenario_start");
+        }
+        return DescribeRules();
+    }
+
+    // The scenario commands take over every bot and teleport players: never on a public server.
+    private bool ScenarioAllowed(out string reason)
+    {
+        reason = "";
+        if (ScenarioEnableCvar.Value == 0) { reason = "botml_scenario_enable is 0"; return false; }
+        if (ConVar<bool>.Find("sv_lan")?.Value != true) { reason = "sv_lan is not 1"; return false; }
+        if (GameState.HumanCount() > 0) { reason = "humans connected"; return false; }
+        if (scenario == null && log != null) scenario = new ScenarioRunner(log, () => controllerApi, () => ml, PrepareLiveRound);
+        if (scenario == null) { reason = "no log"; return false; }
+        return true;
+    }
+
     private BotDriver DriverFor(int slot)
     {
         if (!driversBySlot.TryGetValue(slot, out var driver))
@@ -360,6 +419,7 @@ public sealed class BotMlPlugin : BasePlugin
 
     private void OnMapStart(string mapName)
     {
+        ml?.ClearVolumes();
         currentMap = mapName;
         mapStarts++;
         stuckSinceTime = -1f;
@@ -464,7 +524,7 @@ public sealed class BotMlPlugin : BasePlugin
         }
         lastTickTimestamp = now;
 
-        if (serverTick % 64 == 0) KeepAlive();
+        if (serverTick % 64 == 0 && scenario?.Running != true) KeepAlive();
         if (pinBotScores && serverTick % 16 == 0) ResetBotScores();
         if (controllerApi != null && serverTick % 320 == 0) WatchProfileDrift();
 
@@ -477,6 +537,12 @@ public sealed class BotMlPlugin : BasePlugin
         bool controlling = selfTest?.Running == true || subtickTest?.Running == true || soakBotCount > 0;
         if (ml != null)
         {
+            if (ModelCvar.Value != ml.ModelName && MlController.KnownModels.ContainsKey(ModelCvar.Value))
+            {
+                Log($"botml_model {ml.ModelName} -> {ModelCvar.Value}: reloading");
+                ml.ModelName = ModelCvar.Value;
+                mlReloadRequested = true;
+            }
             if (mlReloadRequested)
             {
                 mlReloadRequested = false;
@@ -495,6 +561,7 @@ public sealed class BotMlPlugin : BasePlugin
             {
                 if (serverTick % 16 == 0) UpdateBotRegistry();
                 ml.Tick(serverTick, controllerApi);
+                if (scenario?.Running == true) scenario.Tick();
             }
             catch (Exception error)
             {

@@ -32,8 +32,11 @@ public sealed class PolicyModel : IDisposable
     public string Sha256 { get; }
     public int IntraOpThreads { get; }
 
-    public PolicyModel(string modelPath, string expectedSha256, int intraOpThreads)
+    public int FeatureCount { get; }
+
+    public PolicyModel(string modelPath, string expectedSha256, int intraOpThreads, int featureCount = FeatureSpec.FeatureCount)
     {
+        FeatureCount = featureCount;
         byte[] modelBytes = File.ReadAllBytes(modelPath);
         Sha256 = Convert.ToHexStringLower(SHA256.HashData(modelBytes));
         if (!string.Equals(Sha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
@@ -61,8 +64,8 @@ public sealed class PolicyModel : IDisposable
             inputs["previous_action"].ElementType != typeof(float) || inputs["anchor_scale"].ElementType != typeof(float))
             throw new InvalidDataException("model input element types differ from the contract");
         var featureDimensions = inputs["features"].Dimensions;
-        if (featureDimensions.Length != 2 || featureDimensions[1] != FeatureSpec.FeatureCount)
-            throw new InvalidDataException($"features input shape [{string.Join(",", featureDimensions)}] is not [bots,{FeatureSpec.FeatureCount}]");
+        if (featureDimensions.Length != 2 || featureDimensions[1] != FeatureCount)
+            throw new InvalidDataException($"features input shape [{string.Join(",", featureDimensions)}] is not [bots,{FeatureCount}]");
         var previousDimensions = inputs["previous_action"].Dimensions;
         if (previousDimensions.Length != 2 || previousDimensions[1] != PreviousActionSize)
             throw new InvalidDataException($"previous_action input shape [{string.Join(",", previousDimensions)}] is not [bots,{PreviousActionSize}]");
@@ -87,7 +90,7 @@ public sealed class PolicyModel : IDisposable
                     PolicyOutputs outputs)
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
-        using var featureValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, features.AsMemory(0, bots * FeatureSpec.FeatureCount), new long[] { bots, FeatureSpec.FeatureCount });
+        using var featureValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, features.AsMemory(0, bots * FeatureCount), new long[] { bots, FeatureCount });
         using var mapValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, mapIds.AsMemory(0, bots), new long[] { bots });
         using var previousValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, previousAction.AsMemory(0, bots * PreviousActionSize), new long[] { bots, PreviousActionSize });
         using var anchorValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, anchorScale.AsMemory(0, bots), new long[] { bots });
