@@ -275,7 +275,8 @@ public sealed class ScenarioRunner
             string driver = learnedBot == null ? "none" : learnedBot.Degraded ? "degraded" : learnedBot.IsMl ? learnedBot.TierName : "native";
             log.Write($"scn_tick i={scenarioTick} x={origin.X:F1} y={origin.Y:F1} z={origin.Z:F1} pitch={eye.X:F2} yaw={eye.Y:F2} " +
                       $"hp={learnedPawn.Health} inview={(learnedBot?.EnemyInView == true ? 1 : 0)} " +
-                      $"err={(learnedBot?.EnemyInView == true ? Math.Sqrt(learnedBot.InViewBearing * learnedBot.InViewBearing + learnedBot.InViewElevation * learnedBot.InViewElevation) : double.NaN):F2} driver={driver}");
+                      $"err={(learnedBot?.EnemyInView == true ? Math.Sqrt(learnedBot.InViewBearing * learnedBot.InViewBearing + learnedBot.InViewElevation * learnedBot.InViewElevation) : double.NaN):F2} " +
+                      $"intent={(learnedBot?.Tier?.Intent ?? 0):F0} driver={driver}");
         }
         else learnedDeadTicks++;
 

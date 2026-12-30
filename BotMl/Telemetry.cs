@@ -7,6 +7,7 @@ namespace BotMl;
 public sealed class BotMlLog : IDisposable
 {
     private readonly StreamWriter writer;
+    public bool EchoToConsole { get; set; } = true;   // off in tests outside a server (the console call is native)
 
     public BotMlLog(string path)
     {
@@ -21,7 +22,7 @@ public sealed class BotMlLog : IDisposable
     {
         string line = $"{DateTime.UtcNow:yyyy-MM-ddTHH:mm:ss.fffZ} {message}";
         writer.WriteLine(line);
-        CounterStrikeSharp.API.Server.PrintToConsole($"[BotMl] {message}");
+        if (EchoToConsole) CounterStrikeSharp.API.Server.PrintToConsole($"[BotMl] {message}");
     }
 
     public void Dispose() => writer.Dispose();

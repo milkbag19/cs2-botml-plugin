@@ -69,7 +69,7 @@ public sealed class MlController : IDisposable
     private readonly List<(int Attacker, int Victim, Vector3d Origin, bool Headshot)> deathEvents = new();
     private readonly Dictionary<int, Vector3d> activeSmokes = new(), activeFires = new();
     private readonly List<Vector3d> smokeList = new(), fireList = new();   // refreshed once per tick from the two maps
-    private const double TickCostLimitMilliseconds = 2.0;
+    public double TickCostLimitMilliseconds { get; set; } = 2.0;   // botml_tick_budget_ms
     private const int TickCostLimitRun = 64;
     private const int ReadbackSampleTicks = 128;
     private const float ReadbackToleranceDegrees = 1.0f;
@@ -144,7 +144,8 @@ public sealed class MlController : IDisposable
     private readonly double[] uniforms = new double[TierRuntime.TickUniforms];
     private readonly double[] yawLogits = new double[TierRuntime.YawBins], pitchLogits = new double[TierRuntime.PitchBins],
         moveLogits = new double[TierRuntime.MoveClasses], buttonLogits = new double[TierRuntime.Buttons], intentLogits = new double[2];
-    private readonly Vector traceStart = new(0f, 0f, 0f), traceEnd = new(0f, 0f, 0f);
+    // CounterStrikeSharp vectors are native-backed: created on first trace so the controller can be built outside a server (tests)
+    private Vector? traceStart, traceEnd;
     private readonly CounterStrikeSharp.API.Modules.Utils.TraceOptions traceOptions = new() { InteractsWith = Masks.SolidBrushOnly };
     private int serverTick;
 
@@ -196,7 +197,9 @@ public sealed class MlController : IDisposable
             if (asyncInference) worker = new InferenceWorker(Model);
             LoadError = "";
             log.Write($"ml model loaded name={ModelName} feature_spec=v{SpecVersion} sha256={Model.Sha256} tiers={TierTableVersion} threads={IntraOpThreads} async={AsyncInference} {Model.DescribeGraph()}");
-            foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl)) bot.PendingReset = true;
+            // A live model switch (botml_model) can change the feature spec: rebuild the tier runtime and extractors
+            // of every learned bot for the loaded spec (0.3.1 kept a null v2 extractor and threw in ExtractFeatures).
+            foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl)) MakeMl(bot, bot.TierIndex);
             return true;
         }
         catch (Exception error)
@@ -566,6 +569,8 @@ public sealed class MlController : IDisposable
 
     private double TraceFraction(Vector3d start, Vector3d end, CCSPlayerPawn ignore)
     {
+        traceStart ??= new Vector(0f, 0f, 0f);
+        traceEnd ??= new Vector(0f, 0f, 0f);
         traceStart.X = (float)start.X; traceStart.Y = (float)start.Y; traceStart.Z = (float)start.Z;
         traceEnd.X = (float)end.X; traceEnd.Y = (float)end.Y; traceEnd.Z = (float)end.Z;
         TracesThisWindow++;
@@ -591,7 +596,12 @@ public sealed class MlController : IDisposable
             tickInput.Smokes = smokeList;
             tickInput.Fires = fireList;
         }
-        extractor.TraceRequests(tickInput, segments, rays);
+        if (SpecVersion == 2)
+        {
+            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll);
+            bot.ExtractorV2.TraceRequests(tickInput, segments, rays);
+        }
+        else extractor.TraceRequests(tickInput, segments, rays);
         enemyLos.Clear();
         foreach (var segment in segments)
         {
@@ -623,7 +633,11 @@ public sealed class MlController : IDisposable
         }
         bot.RayTicks++;
         var rayDistances = bot.RayDistances;
-        if (SpecVersion == 2) bot.ExtractorV2!.Step(tickInput, enemyLos, rayDistances, bot.Features);
+        if (SpecVersion == 2)
+        {
+            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll);
+            bot.ExtractorV2.Step(tickInput, enemyLos, rayDistances, bot.Features);
+        }
         else extractor.Step(tickInput, enemyLos, rayDistances, bot.Features, bot.SlotEnemyIds);
         for (int index = 0; index < FeatureCount; index++) bot.RawFeatures[index] = bot.Features[index];
         bot.Tier!.Perceive(bot.RawFeatures, bot.Perceived);

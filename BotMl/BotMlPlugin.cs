@@ -43,7 +43,7 @@ namespace BotMl;
 public sealed class BotMlPlugin : BasePlugin
 {
     public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.3.2";
+    public override string ModuleVersion => "0.3.3";
     public override string ModuleAuthor => "cs2-botml";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
@@ -90,10 +90,13 @@ public sealed class BotMlPlugin : BasePlugin
 
     // ---- P4 learned runtime ----
     public FakeConVar<int> MlEnabledCvar = new("botml_ml", "learned-bot control on (1) or off (0)", 1);
+    public FakeConVar<int> PrefixModelCvar = new("botml_prefix_model", "show the loaded model in the tag, e.g. [AI v4] Pro (1)", 1);
+    public FakeConVar<float> TickBudgetCvar = new("botml_tick_budget_ms", "game-thread ML cost per tick that counts as over budget (64 ticks in a row degrade one bot)", 2.0f);
     public FakeConVar<string> ModelCvar = new("botml_model", "policy files to load: v2 (feature spec v1, default) or v3 (feature spec v2, human-perception inputs; rig only)", "v2");
     public FakeConVar<int> ScenarioEnableCvar = new("botml_scenario_enable", "private rig only: allow the demo-scenario evaluation commands (needs sv_lan 1)", 0);
     private ScenarioRunner? scenario;
     private long namedDegradeEvents;
+    private string namedModel = "";
     public FakeConVar<string> MixCvar = new("botml_mix", "tier shares of the ML bots, e.g. pro:10,25k:15,20k:25,avg:50", "pro:10,25k:15,20k:25,avg:50");
     public FakeConVar<string> MixCountsCvar = new("botml_mix_counts", "absolute ML bot counts pro,25k,20k,avg (empty = use botml_mix)", "");
     public FakeConVar<int> MlQuotaCvar = new("botml_ml_quota", "ML bots when botml_mix is used (-1 = every bot)", -1);
@@ -139,6 +142,7 @@ public sealed class BotMlPlugin : BasePlugin
         ml.Load(InferThreadsCvar.Value, InferAsyncCvar.Value != 0);
         InferThreadsCvar.ValueChanged += (_, _) => mlReloadRequested = true;
         InferAsyncCvar.ValueChanged += (_, _) => mlReloadRequested = true;
+        PrefixModelCvar.ValueChanged += (_, _) => { if (ml != null) foreach (var bot in ml.BotsBySlot.Values) ApplyName(bot); };
         PrefixCvar.ValueChanged += (_, _) => { if (ml != null) foreach (var bot in ml.BotsBySlot.Values) ApplyName(bot); };
 
         RegisterListener<Listeners.OnTick>(OnTick);
@@ -556,15 +560,17 @@ public sealed class BotMlPlugin : BasePlugin
             ml.Enabled = MlEnabledCvar.Value != 0 && !controlling && !mlFaulted;
             ml.RayStride = RayStrideCvar.Value;
             ml.DegradeOnBudget = DegradeCvar.Value != 0;
+            ml.TickCostLimitMilliseconds = Math.Clamp(TickBudgetCvar.Value, 0.5, 12.0);
             ml.MoveTemperatureScale = MoveTemperatureScaleCvar.Value;
             ml.ShareHeadLos = ShareHeadLosCvar.Value != 0;
             try
             {
                 if (serverTick % 16 == 0) UpdateBotRegistry();
                 ml.Tick(serverTick, controllerApi);
-                if (ml.DegradeEvents != namedDegradeEvents)
+                if (ml.DegradeEvents != namedDegradeEvents || ml.ModelName != namedModel)
                 {
                     namedDegradeEvents = ml.DegradeEvents;
+                    namedModel = ml.ModelName;
                     foreach (var bot in ml.BotsBySlot.Values) ApplyName(bot);
                 }
                 if (scenario?.Running == true) scenario.Tick();
@@ -1041,10 +1047,12 @@ public sealed class BotMlPlugin : BasePlugin
         if (controller == null || !controller.IsValid || controller.UserId != bot.UserId) return;
         // Only bots the learned policy is driving carry the tag; degraded or native bots show their stock name.
         bool learned = bot.IsMl && !bot.Degraded && ml != null && ml.Driving;
+        string modelName = ml?.ModelName ?? "v2";
+        bool includeModel = PrefixModelCvar.Value != 0;
         string wanted = PrefixCvar.Value == 0 ? bot.BaseName
-            : learned ? TierMix.Prefixes[bot.TierName] + bot.BaseName
-            : bot.IsMl && bot.Degraded ? TierMix.FallbackPrefix + bot.BaseName
-            : NativePrefixCvar.Value != 0 ? TierMix.NativePrefix + bot.BaseName
+            : learned ? TierMix.FormatName(bot.BaseName, bot.TierName, modelName, false, includeModel)
+            : bot.IsMl && bot.Degraded ? TierMix.FormatName(bot.BaseName, bot.TierName, modelName, true, includeModel)
+            : NativePrefixCvar.Value != 0 ? TierMix.FormatName(bot.BaseName, null, modelName, false, includeModel)
             : bot.BaseName;
         if (controller.PlayerName == wanted) return;
         controller.PlayerName = wanted;

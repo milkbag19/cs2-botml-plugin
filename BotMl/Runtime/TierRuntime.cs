@@ -22,6 +22,7 @@ public sealed class TierParameters
     public double MoveIdleLogitOffset;       // v2: subtracted from the "no move key" logit before the temperature
     public double AimSmoothingIdle = -1;     // v2: aim smoothing while no enemy is visible in view (-1 = AimSmoothing)
     public double IntentOnLogitOffset;       // v2: added to the engage switch-on logit while an enemy is visible in view
+    public double IntentOffLogitOffset;      // v2: added to the engage switch-off logit while an enemy is visible in view
 
     public TierParameters Clone() => (TierParameters)MemberwiseClone();
 
@@ -64,6 +65,7 @@ public sealed class TierParameters
                 MoveIdleLogitOffset = Number("move_idle_logit_offset"),
                 AimSmoothingIdle = tier.TryGetProperty("aim_smoothing_idle", out var idleSmoothing) ? idleSmoothing.GetDouble() : -1,
                 IntentOnLogitOffset = tier.TryGetProperty("intent_on_logit_offset", out var intentOffset) ? intentOffset.GetDouble() : 0,
+                IntentOffLogitOffset = tier.TryGetProperty("intent_off_logit_offset", out var intentOffOffset) ? intentOffOffset.GetDouble() : 0,
             };
             table[parameters.Name] = parameters;
         }
@@ -320,7 +322,7 @@ public sealed class TierRuntime
         PreviousMoveClass = modelMoveClass;
 
         double switchOn = Sigmoid((intentLogits[0] + (EnemyInView ? parameters.IntentOnLogitOffset : 0.0)) / parameters.TemperatureIntent);
-        double switchOff = Sigmoid(intentLogits[1] / parameters.TemperatureIntent);
+        double switchOff = Sigmoid((intentLogits[1] + (EnemyInView ? parameters.IntentOffLogitOffset : 0.0)) / parameters.TemperatureIntent);
         Intent = Intent > 0.5 ? (uniforms[13] >= switchOff ? 1.0 : 0.0) : (uniforms[13] < switchOn ? 1.0 : 0.0);
 
         AppliedMoveClass = appliedMoveClass;

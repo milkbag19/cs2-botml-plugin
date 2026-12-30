@@ -97,8 +97,25 @@ public static class TierMix
 
     public static string StripPrefix(string name)
     {
-        foreach (string prefix in Prefixes.Values.Append(NativePrefix).Concat(LegacyPrefixes))
+        // model-tagged form from 0.3.3: "[AI v4] Pro Rock", "[AI v4] Fallback Rock"
+        var modelTag = System.Text.RegularExpressions.Regex.Match(name, @"^\[AI v[0-9]+\] (Pro|25k|20k|Avg|Fallback) ");
+        if (modelTag.Success) return name[modelTag.Length..];
+        foreach (string prefix in Prefixes.Values.Append(NativePrefix).Append(FallbackPrefix).Concat(LegacyPrefixes))
             if (name.StartsWith(prefix, StringComparison.Ordinal)) return name[prefix.Length..];
         return name;
+    }
+
+    public static readonly Dictionary<string, string> TierLabels = new() { ["pro"] = "Pro", ["25k"] = "25k", ["20k"] = "20k", ["avg"] = "Avg" };
+    public const int MaxNameBytes = 31;   // engine player-name limit is 32 bytes including the terminator
+
+    // The tag a bot shows: learned "[AI v4] Pro Rock" (or "[AI] Pro Rock" without the model), degraded
+    // "[AI v4] Fallback Rock", stock "[AI] Stock Rock". The player-style part is truncated to fit, never the tag.
+    public static string FormatName(string baseName, string? tierName, string modelName, bool degraded, bool includeModel)
+    {
+        string tag = tierName == null ? NativePrefix
+            : (includeModel ? $"[AI {modelName}] " : "[AI] ") + (degraded ? "Fallback " : TierLabels[tierName] + " ");
+        string name = baseName;
+        while (name.Length > 0 && System.Text.Encoding.UTF8.GetByteCount(tag + name) > MaxNameBytes) name = name[..^1];
+        return tag + name.TrimEnd();
     }
 }
