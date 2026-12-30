@@ -18,7 +18,9 @@ public sealed class FeatureExtractorV2
     public const int RayBase = UtilityBase + 8;                                         // 135
     public const int SoundMemoryTicks = 64, MemoryTicks = 512, KillFeedTicks = 512;
     // spec v2.1: threat directions appended after the rays (damage indicator for the last 2 hits, newest unseen sound)
-    public const int FeatureCountV21 = FeatureCount + 13, HitSlots = 2, HitIndicatorTicks = 128, ThreatBase = FeatureCount;
+    public const int FeatureCountV21 = FeatureCount + 13, HitSlots = 2, HitIndicatorTicks = 128;
+    public const int FeatureCountV24 = FeatureCount + 27 + 13;   // spec v2.4: v2.3 followed by the v2.1 threat block
+    public int ThreatBase => NavFeatures ? FeatureCount + 27 : FeatureCount;
     public const int FeatureCountV23 = FeatureCount + 27, NavBase = FeatureCount;   // spec v2.3: navigation + known angles
     public NavTables? Nav { get; set; }   // spec v2.3 tables of the current map (null: the block stays zero)
     public bool NavFeatures { get; }
@@ -34,6 +36,8 @@ public sealed class FeatureExtractorV2
     private readonly FeatureSpec spec;
     public bool FreeForAll { get; }
     public bool ThreatFeatures { get; }
+    // spec v2.4: no hidden-player information (sounds stored only when audible at emission, no enemy kill-feed positions)
+    public bool StrictPerception { get; init; }
     private readonly List<(int Tick, Vector3d AttackerEye)> hits = new();
     private int? lastShotTick;
     private readonly List<(int Tick, double Amount)> damageEvents = new();
@@ -58,6 +62,7 @@ public sealed class FeatureExtractorV2
         this.spec = spec;
         FreeForAll = freeForAll;
         ThreatFeatures = threatFeatures;
+        StrictPerception = navFeatures;   // default for v2.3/v2.4; the plugin turns it on for every model (botml_strict_perception)
         helper = new TraceRequestHelper(spec, freeForAll);
     }
 
@@ -130,16 +135,18 @@ public sealed class FeatureExtractorV2
             var current = (other.IsAirborne, other.ClipAmmo, other.ItemDefinitionIndex);
             previousState[other.PlayerId] = current;
             if (!IsEnemy(own, other)) continue;
+            double soundDistance = StrictPerception ? Egocentric(own.Eye(), own.Yaw, own.Pitch, new Vector3d(other.Origin.X, other.Origin.Y, other.Origin.Z + FeatureSpec.EyeHeightStanding)).Distance : 0.0;
+            bool Heard(int channel) => !StrictPerception || soundDistance < SoundRangeUnits[channel];
             double speed = Math.Sqrt(other.Velocity.X * other.Velocity.X + other.Velocity.Y * other.Velocity.Y);
-            if (!other.IsAirborne && speed >= FootstepMinSpeed && !other.IsWalking && other.DuckAmount < 0.5)
+            if (Heard(0) && !other.IsAirborne && speed >= FootstepMinSpeed && !other.IsWalking && other.DuckAmount < 0.5)
                 sounds[(other.PlayerId, 0)] = (tickInput.Tick, other.Origin);
-            if (tickInput.FiredIds.Contains(other.PlayerId)) sounds[(other.PlayerId, 1)] = (tickInput.Tick, other.Origin);
+            if (Heard(1) && tickInput.FiredIds.Contains(other.PlayerId)) sounds[(other.PlayerId, 1)] = (tickInput.Tick, other.Origin);
             if (hadPrevious)
             {
                 bool jumpedOrLanded = previous.Airborne != current.IsAirborne;
                 bool reloaded = current.ItemDefinitionIndex == previous.Item && current.ClipAmmo > previous.Clip;
                 bool switched = current.ItemDefinitionIndex != previous.Item;
-                if (jumpedOrLanded || reloaded || switched) sounds[(other.PlayerId, 2)] = (tickInput.Tick, other.Origin);
+                if (Heard(2) && (jumpedOrLanded || reloaded || switched)) sounds[(other.PlayerId, 2)] = (tickInput.Tick, other.Origin);
             }
         }
         staleSounds.Clear();
@@ -336,6 +343,7 @@ public sealed class FeatureExtractorV2
             features[slotBase + 3] = (float)Math.Sin(bearing * Math.PI / 180.0);
             features[slotBase + 4] = (float)Math.Cos(bearing * Math.PI / 180.0);
             features[slotBase + 5] = (float)Math.Min(distance / FeatureSpec.DistanceScale, FeatureSpec.DistanceClip);
+            if (StrictPerception && victimEnemy) { features[slotBase + 3] = 0f; features[slotBase + 4] = 0f; features[slotBase + 5] = 0f; }
         }
 
         for (int group = 0; group < 2; group++)
@@ -364,7 +372,6 @@ public sealed class FeatureExtractorV2
         {
             if (Nav != null) Nav.Features(own, features.AsSpan(NavBase, 27));
             else Array.Clear(features, NavBase, 27);
-            return;
         }
         if (!ThreatFeatures) return;
 

@@ -43,7 +43,7 @@ namespace BotMl;
 public sealed class BotMlPlugin : BasePlugin
 {
     public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.3.4";
+    public override string ModuleVersion => "0.3.5";
     public override string ModuleAuthor => "cs2-botml";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
@@ -82,6 +82,8 @@ public sealed class BotMlPlugin : BasePlugin
     private readonly Dictionary<string, float> firstSkillByBot = new();
     private long profileDriftEvents;
     private string? forcedLoadout;
+    private DmLoadout? dmLoadout;
+    private string currentMapName = "";
     private long loadoutsGiven;
     private string? mixConfigName;
     private float mixConfigDelaySeconds = 8f;
@@ -90,6 +92,8 @@ public sealed class BotMlPlugin : BasePlugin
 
     // ---- P4 learned runtime ----
     public FakeConVar<int> MlEnabledCvar = new("botml_ml", "learned-bot control on (1) or off (0)", 1);
+    public FakeConVar<int> StrictPerceptionCvar = new("botml_strict_perception", "learned bots get no hidden-player information (kill feed without unseen positions, sounds only when audible when made)", 1);
+    public FakeConVar<int> DmLoadoutCvar = new("botml_dm_loadout", "deathmatch: learned bots get a primary + secondary drawn from the pros' weapon time per map and side at each spawn", 1);
     public FakeConVar<int> PrefixModelCvar = new("botml_prefix_model", "show the loaded model in the tag, e.g. [AI v4] Pro (1)", 1);
     public FakeConVar<float> TickBudgetCvar = new("botml_tick_budget_ms", "game-thread ML cost per tick that counts as over budget (64 ticks in a row degrade one bot)", 2.0f);
     public FakeConVar<string> ModelCvar = new("botml_model", "policy files to load: v2 (feature spec v1, default) or v3 (feature spec v2, human-perception inputs; rig only)", "v2");
@@ -140,6 +144,8 @@ public sealed class BotMlPlugin : BasePlugin
         log = new BotMlLog(Path.Combine(ModuleDirectory, "botml.log"));
         log.Write($"load version={ModuleVersion} hot_reload={hotReload}");
         ml = new MlController(log, ModuleDirectory, DriverFor, ReleaseSlot, Environment.TickCount);
+        try { dmLoadout = DmLoadout.Load(Path.Combine(ModuleDirectory, "data", "dm_loadouts.json")); }
+        catch (Exception error) { Log($"dm_loadout load failed: {error.Message}"); }
         ml.Load(InferThreadsCvar.Value, InferAsyncCvar.Value != 0);
         InferThreadsCvar.ValueChanged += (_, _) => mlReloadRequested = true;
         InferAsyncCvar.ValueChanged += (_, _) => mlReloadRequested = true;
@@ -208,8 +214,13 @@ public sealed class BotMlPlugin : BasePlugin
         {
             var spawned = gameEvent.Userid;
             if (spawned != null && spawned.IsValid && spawned.UserId is int spawnedUserId) ml?.OnSpawnEvent(spawnedUserId);
-            if (forcedLoadout == null || spawned == null || !spawned.IsValid || !spawned.IsBot) return HookResult.Continue;
+            if (spawned == null || !spawned.IsValid || !spawned.IsBot) return HookResult.Continue;
             int spawnedSlot = spawned.Slot;
+            if (forcedLoadout == null)
+            {
+                if (dmLoadout != null && DmLoadoutCvar.Value != 0 && IsDeathmatch()) AddTimer(0.3f, () => GiveDmLoadout(spawnedSlot), TimerFlags.STOP_ON_MAPCHANGE);
+                return HookResult.Continue;
+            }
             AddTimer(0.1f, () => GiveForcedLoadout(spawnedSlot), TimerFlags.STOP_ON_MAPCHANGE);
             return HookResult.Continue;
         });
@@ -438,6 +449,7 @@ public sealed class BotMlPlugin : BasePlugin
         deadSinceBySlot.Clear();
         firstSkillByBot.Clear();
         Log($"map_start map={mapName} count={mapStarts}");
+        currentMapName = mapName;
         assignmentHoldUntilTick = serverTick + 3 * 64;
         AddTimer(1.0f, ExecServerConfig, TimerFlags.STOP_ON_MAPCHANGE);
         if (ml != null)
@@ -547,6 +559,7 @@ public sealed class BotMlPlugin : BasePlugin
             if (serverTick % 320 == 0) WriteStatusFile();
             return;
         }
+        if (ml != null) ml.StrictPerception = StrictPerceptionCvar.Value != 0;
         bool controlling = selfTest?.Running == true || subtickTest?.Running == true || soakBotCount > 0;
         if (ml != null)
         {
@@ -662,6 +675,26 @@ public sealed class BotMlPlugin : BasePlugin
             $"tick_interval n={intervalWindow.Count} avg_ms={intervalWindow.Average():F2} p99_ms={intervalWindow[(int)(0.99 * (intervalWindow.Count - 1))]:F2} max_ms={intervalWindow[^1]:F2} over_50ms_total={intervalsOver50Milliseconds}";
         intervalWindow.Clear();
         return description;
+    }
+
+    private static bool IsDeathmatch() => ConVar<int>.Find("game_type")?.Value == 1 && ConVar<int>.Find("game_mode")?.Value == 2;
+
+    // Deathmatch loadout for learned bots only (stock bots buy for themselves): knife + a primary and a secondary of
+    // the bot's own team buy menu, drawn from the pros' weapon time on this map (DmLoadout).
+    private void GiveDmLoadout(int slot)
+    {
+        if (dmLoadout == null || ml == null) return;
+        var controller = Utilities.GetPlayerFromSlot(slot);
+        if (controller == null || !controller.IsValid || !controller.PawnIsAlive) return;
+        if (!ml.BotsBySlot.TryGetValue(slot, out var bot) || !bot.IsMl) return;
+        var picked = dmLoadout.Pick(currentMapName, controller.TeamNum);
+        if (picked == null) return;
+        controller.RemoveWeapons();
+        controller.GiveNamedItem("weapon_knife");
+        controller.GiveNamedItem($"weapon_{picked.Value.Secondary}");
+        controller.GiveNamedItem($"weapon_{picked.Value.Primary}");
+        loadoutsGiven++;
+        if (dmLoadout.Given % 25 == 0) Log($"dm_loadout map={currentMapName} n={dmLoadout.Given} given/pro {dmLoadout.Describe(currentMapName)}");
     }
 
     // Fixed-weapon deathmatch for tier measurements: knife + the forced primary, nothing else.
@@ -905,7 +938,7 @@ public sealed class BotMlPlugin : BasePlugin
 
     private void Status()
     {
-        Log($"status api={(controllerApi != null ? controllerApi.ApiVersion.ToString() : "none")} drivers={driversBySlot.Count} " +
+        Log($"status model={ml?.ModelName} version={ml?.DisplayVersion} strict={StrictPerceptionCvar.Value} api={(controllerApi != null ? controllerApi.ApiVersion.ToString() : "none")} drivers={driversBySlot.Count} " +
             $"locked={driversBySlot.Values.Count(driver => driver.HasLock)} soak_bots={soakBotCount} selftest={selfTest?.Running} " +
             $"control_cost_total[{controlCost.DescribeTotals()}] weapon_fire={weaponFireEvents} jumps={jumpEvents} keepalive={keepAliveStrategy}");
         if (ml != null)
@@ -1069,7 +1102,7 @@ public sealed class BotMlPlugin : BasePlugin
         if (controller == null || !controller.IsValid || controller.UserId != bot.UserId) return;
         // Only bots the learned policy is driving carry the tag; degraded or native bots show their stock name.
         bool learned = bot.IsMl && !bot.Degraded && ml != null && ml.Driving;
-        string modelName = ml?.ModelName ?? "v2";
+        string modelName = ml?.DisplayVersion ?? "v2";
         bool includeModel = PrefixModelCvar.Value != 0;
         string wanted = PrefixCvar.Value == 0 ? bot.BaseName
             : learned ? TierMix.FormatName(bot.BaseName, bot.TierName, modelName, false, includeModel)

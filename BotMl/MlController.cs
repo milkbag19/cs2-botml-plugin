@@ -22,9 +22,9 @@ public sealed class ManagedBot
     public FeatureExtractor? Extractor;
     public FeatureExtractorV2? ExtractorV2;
     public readonly float[] Hidden = new float[PolicyModel.HiddenLayers * PolicyModel.HiddenSize];
-    public readonly float[] Features = new float[FeatureExtractorV2.FeatureCountV23];
-    public readonly double[] RawFeatures = new double[FeatureExtractorV2.FeatureCountV23];
-    public readonly double[] Perceived = new double[FeatureExtractorV2.FeatureCountV23];
+    public readonly float[] Features = new float[FeatureExtractorV2.FeatureCountV24];
+    public readonly double[] RawFeatures = new double[FeatureExtractorV2.FeatureCountV24];
+    public readonly double[] Perceived = new double[FeatureExtractorV2.FeatureCountV24];
     public readonly int[] SlotEnemyIds = new int[FeatureSpec.EnemySlots];
     public readonly double[] RayDistances = new double[FeatureSpec.RayCount];
     public int RayTicks;
@@ -63,14 +63,19 @@ public sealed class MlController : IDisposable
         ["v3"] = ("c99b60e36836860c63ec55d4c5d4678ff083e019397e53cfc5d0009078fb1ddd", 2),
         ["v4"] = ("e6d41375aa170676118b85a2ea752fa080149d0680e6c9e050b5d7589e171dce", 2),   // v3 + DART view perturbation
         ["rl12"] = ("7484f80abb87f72d137bfe8421d33ae28b2d66cd40b282337eeb0737e346d9cc", 2),   // PPO iteration auto12 from v4 (frozen copy of rl)
+        ["v9"] = ("V9_SHA256_PLACEHOLDER", 6),   // spec v2.4 = v2.3 + threat directions (inputs only), v7 recipe
         ["v8"] = ("V8_SHA256_PLACEHOLDER", 5),   // v7 + exact-weapon embedding with balanced weapon sampling
         ["v7"] = ("V7_SHA256_PLACEHOLDER", 5),   // spec v2.3 (navigation + known angles), v4 recipe
         ["v6"] = ("0da24d529845120567e9425888f130f043282a54a2b44786fc97d8458bc375b6", 3),   // spec v2.1 (threat directions) + DART + spray + threat weighting, 204 demos
         ["v5"] = ("6345e400d55c41b892e2dd434b9240ae8dd0495b8ee4507634fdcc33ffd7c626", 2),   // v4 recipe + spray weighting, 204 demos
     };
     public string ModelName { get; set; } = "v2";
+    // no hidden-player information for any spec-2.x model (kill feed without unseen positions, sounds only when audible
+    // at emission); botml_strict_perception, applied to extractors built after a change (spawns, model loads)
+    public bool StrictPerception { get; set; } = true;
+    public string DisplayVersion { get; private set; } = "v2";   // G.M.P from data/manifest_<id>.json (model/REGISTRY.md), else the id
     public int SpecVersion { get; private set; } = 1;
-    public int FeatureCount => SpecVersion == 5 ? FeatureExtractorV2.FeatureCountV23 : SpecVersion == 3 ? FeatureExtractorV2.FeatureCountV21 : SpecVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
+    public int FeatureCount => SpecVersion == 6 ? FeatureExtractorV2.FeatureCountV24 : SpecVersion == 5 ? FeatureExtractorV2.FeatureCountV23 : SpecVersion == 3 ? FeatureExtractorV2.FeatureCountV21 : SpecVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
     private NavTables? navTables;
     private string navTablesMap = "";
     // spec v2.3: the current map's nav tables (data/nav/<map>.bin), reloaded on a map change
@@ -210,6 +215,13 @@ public sealed class MlController : IDisposable
             }
             else if (!KnownModels.TryGetValue(ModelName, out known)) throw new InvalidDataException($"unknown botml_model {ModelName}");
             SpecVersion = known.SpecVersion;
+            DisplayVersion = ModelName;
+            string manifestPath = Path.Combine(dataDirectory, $"manifest_{ModelName}.json");
+            if (File.Exists(manifestPath))
+            {
+                using var manifest = System.Text.Json.JsonDocument.Parse(File.ReadAllText(manifestPath));
+                if (manifest.RootElement.TryGetProperty("version", out var versionElement)) DisplayVersion = versionElement.GetString() ?? ModelName;
+            }
             tierTable = TierParameters.LoadTable(Path.Combine(dataDirectory, $"tiers_{ModelName}.json"), out string tierVersion);
             TierTableVersion = tierVersion;
             (yawCenters, pitchCenters) = AngleBins.Load(Path.Combine(dataDirectory, $"bins_{ModelName}.json"));
@@ -220,7 +232,7 @@ public sealed class MlController : IDisposable
             AsyncInference = asyncInference;
             if (asyncInference) worker = new InferenceWorker(Model);
             LoadError = "";
-            log.Write($"ml model loaded name={ModelName} feature_spec=v{SpecVersion} sha256={Model.Sha256} tiers={TierTableVersion} threads={IntraOpThreads} async={AsyncInference} {Model.DescribeGraph()}");
+            log.Write($"ml model loaded name={ModelName} version={DisplayVersion} feature_spec=v{SpecVersion} sha256={Model.Sha256} tiers={TierTableVersion} threads={IntraOpThreads} async={AsyncInference} {Model.DescribeGraph()}");
             // A live model switch (botml_model) can change the feature spec: rebuild the tier runtime and extractors
             // of every learned bot for the loaded spec (0.3.1 kept a null v2 extractor and threw in ExtractFeatures).
             foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl)) MakeMl(bot, bot.TierIndex);
@@ -276,7 +288,7 @@ public sealed class MlController : IDisposable
         if (!bot.Tier.PerceptionPortedTo(SpecVersion))
             log.Write($"tier {parameters.Name}: reaction delay / crosshair offset are not ported to feature spec v2; slot {bot.Slot} runs without them");
         bot.Extractor = new FeatureExtractor(Spec!, FreeForAll);
-        bot.ExtractorV2 = SpecVersion >= 2 ? new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion == 3, SpecVersion == 5) { Nav = navTables } : null;
+        bot.ExtractorV2 = SpecVersion >= 2 ? new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 } : null;
         bot.PendingReset = true;
         Telemetry.Track(bot.Slot, bot.TierName);
     }
@@ -645,7 +657,7 @@ public sealed class MlController : IDisposable
         }
         if (SpecVersion >= 2)
         {
-            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion == 3, SpecVersion == 5) { Nav = navTables };
+            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 };
             bot.ExtractorV2.TraceRequests(tickInput, segments, rays);
         }
         else extractor.TraceRequests(tickInput, segments, rays);
@@ -682,7 +694,7 @@ public sealed class MlController : IDisposable
         var rayDistances = bot.RayDistances;
         if (SpecVersion >= 2)
         {
-            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion == 3, SpecVersion == 5) { Nav = navTables };
+            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 };
             bot.ExtractorV2.Step(tickInput, enemyLos, rayDistances, bot.Features);
         }
         else extractor.Step(tickInput, enemyLos, rayDistances, bot.Features, bot.SlotEnemyIds);
@@ -903,7 +915,7 @@ public sealed class MlController : IDisposable
         foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl))
         {
             bot.Extractor = new FeatureExtractor(Spec!, freeForAll);
-            bot.ExtractorV2 = SpecVersion >= 2 ? new FeatureExtractorV2(Spec!, freeForAll, SpecVersion == 3, SpecVersion == 5) { Nav = navTables } : null;
+            bot.ExtractorV2 = SpecVersion >= 2 ? new FeatureExtractorV2(Spec!, freeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 } : null;
             bot.PendingReset = true;
         }
     }

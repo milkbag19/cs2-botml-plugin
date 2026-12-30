@@ -6,7 +6,7 @@ namespace BotMl;
 public sealed class InferenceJob
 {
     public int Bots;
-    public float[] Features = new float[16 * FeatureExtractorV2.FeatureCountV23];
+    public float[] Features = new float[16 * FeatureExtractorV2.FeatureCountV24];
     public long[] MapIds = new long[16];
     public float[] Intent = new float[16];
     public float[] PreviousAction = new float[16 * PolicyModel.PreviousActionSize];
@@ -22,7 +22,7 @@ public sealed class InferenceJob
     {
         if (MapIds.Length >= bots) return;
         int capacity = Math.Max(bots, MapIds.Length * 2);
-        Features = new float[capacity * FeatureExtractorV2.FeatureCountV23];
+        Features = new float[capacity * FeatureExtractorV2.FeatureCountV24];
         MapIds = new long[capacity];
         Intent = new float[capacity];
         PreviousAction = new float[capacity * PolicyModel.PreviousActionSize];
