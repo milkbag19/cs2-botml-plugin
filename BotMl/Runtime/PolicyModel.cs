@@ -24,6 +24,7 @@ public sealed class PolicyModel : IDisposable
     public const int HiddenSize = 256;
     public const int PreviousActionSize = 17;
     public static readonly string[] InputNames = { "features", "map_id", "previous_action", "intent", "hidden", "anchor_scale" };
+    public bool HasWeaponInput { get; }   // models with a weapon embedding take an extra int64 [bots] input "weapon_id"
     public static readonly string[] OutputNames = { "yaw_logits", "pitch_logits", "move_logits", "button_logits", "intent_logits", "hidden_out" };
     private static readonly int[] OutputWidths = { TierRuntime.YawBins, TierRuntime.PitchBins, TierRuntime.MoveClasses, TierRuntime.Buttons, 2 };
 
@@ -55,7 +56,8 @@ public sealed class PolicyModel : IDisposable
 
         var inputs = session.InputMetadata;
         var outputs = session.OutputMetadata;
-        if (!inputs.Keys.OrderBy(name => name).SequenceEqual(InputNames.OrderBy(name => name)))
+        HasWeaponInput = inputs.ContainsKey("weapon_id");
+        if (!inputs.Keys.Where(name => name != "weapon_id").OrderBy(name => name).SequenceEqual(InputNames.OrderBy(name => name)))
             throw new InvalidDataException($"model inputs [{string.Join(",", inputs.Keys)}] != [{string.Join(",", InputNames)}]");
         if (!outputs.Keys.OrderBy(name => name).SequenceEqual(OutputNames.OrderBy(name => name)))
             throw new InvalidDataException($"model outputs [{string.Join(",", outputs.Keys)}] != [{string.Join(",", OutputNames)}]");
@@ -87,7 +89,7 @@ public sealed class PolicyModel : IDisposable
     // features [bots*87], mapIds [bots], previousAction [bots*17] (held keys applied last tick, TierRuntime.FillPreviousAction),
     // intent [bots], hidden [2*bots*256], anchorScale [bots] (tier aim_anchor_scale) -> outputs (arrays are reused when big enough).
     public void Run(int bots, float[] features, long[] mapIds, float[] previousAction, float[] intent, float[] hidden, float[] anchorScale,
-                    PolicyOutputs outputs)
+                    PolicyOutputs outputs, long[]? weaponIds = null)
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         using var featureValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, features.AsMemory(0, bots * FeatureCount), new long[] { bots, FeatureCount });
@@ -96,7 +98,10 @@ public sealed class PolicyModel : IDisposable
         using var anchorValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, anchorScale.AsMemory(0, bots), new long[] { bots });
         using var intentValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, intent.AsMemory(0, bots), new long[] { bots });
         using var hiddenValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, hidden.AsMemory(0, HiddenLayers * bots * HiddenSize), new long[] { HiddenLayers, bots, HiddenSize });
-        using var results = session.Run(runOptions, InputNames, new[] { featureValue, mapValue, previousValue, intentValue, hiddenValue, anchorValue }, OutputNames);
+        using var weaponValue = HasWeaponInput ? OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, (weaponIds ?? new long[bots]).AsMemory(0, bots), new long[] { bots }) : null;
+        var names = HasWeaponInput ? InputNames.Append("weapon_id").ToArray() : InputNames;
+        var values = HasWeaponInput ? new[] { featureValue, mapValue, previousValue, intentValue, hiddenValue, anchorValue, weaponValue! } : new[] { featureValue, mapValue, previousValue, intentValue, hiddenValue, anchorValue };
+        using var results = session.Run(runOptions, names, values, OutputNames);
         outputs.Bots = bots;
         Copy(results[0], ref outputs.YawLogits);
         Copy(results[1], ref outputs.PitchLogits);

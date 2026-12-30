@@ -22,9 +22,9 @@ public sealed class ManagedBot
     public FeatureExtractor? Extractor;
     public FeatureExtractorV2? ExtractorV2;
     public readonly float[] Hidden = new float[PolicyModel.HiddenLayers * PolicyModel.HiddenSize];
-    public readonly float[] Features = new float[FeatureExtractorV2.FeatureCount];
-    public readonly double[] RawFeatures = new double[FeatureExtractorV2.FeatureCount];
-    public readonly double[] Perceived = new double[FeatureExtractorV2.FeatureCount];
+    public readonly float[] Features = new float[FeatureExtractorV2.FeatureCountV23];
+    public readonly double[] RawFeatures = new double[FeatureExtractorV2.FeatureCountV23];
+    public readonly double[] Perceived = new double[FeatureExtractorV2.FeatureCountV23];
     public readonly int[] SlotEnemyIds = new int[FeatureSpec.EnemySlots];
     public readonly double[] RayDistances = new double[FeatureSpec.RayCount];
     public int RayTicks;
@@ -32,6 +32,8 @@ public sealed class ManagedBot
     public int LifeSerial;
     public bool PendingReset = true;
     public bool FiredSinceTick;
+    public readonly List<int> HitAttackersSinceTick = new();
+    public float RewardKills, RewardDamageDealt, RewardDamageTaken;   // rollout recording: reward events since the last decision   // v2.1: attacker user ids of hits on this bot since last tick
     public double DamageSinceTick;
     public float CommandedYaw = float.NaN, CommandedPitch = float.NaN;
     // Scenario start (rig only): the next action is applied relative to this view instead of the pawn's eye angles,
@@ -60,10 +62,25 @@ public sealed class MlController : IDisposable
         ["v2"] = (ExpectedModelSha256, 1),
         ["v3"] = ("c99b60e36836860c63ec55d4c5d4678ff083e019397e53cfc5d0009078fb1ddd", 2),
         ["v4"] = ("e6d41375aa170676118b85a2ea752fa080149d0680e6c9e050b5d7589e171dce", 2),   // v3 + DART view perturbation
+        ["rl12"] = ("7484f80abb87f72d137bfe8421d33ae28b2d66cd40b282337eeb0737e346d9cc", 2),   // PPO iteration auto12 from v4 (frozen copy of rl)
+        ["v8"] = ("V8_SHA256_PLACEHOLDER", 5),   // v7 + exact-weapon embedding with balanced weapon sampling
+        ["v7"] = ("V7_SHA256_PLACEHOLDER", 5),   // spec v2.3 (navigation + known angles), v4 recipe
+        ["v6"] = ("0da24d529845120567e9425888f130f043282a54a2b44786fc97d8458bc375b6", 3),   // spec v2.1 (threat directions) + DART + spray + threat weighting, 204 demos
+        ["v5"] = ("6345e400d55c41b892e2dd434b9240ae8dd0495b8ee4507634fdcc33ffd7c626", 2),   // v4 recipe + spray weighting, 204 demos
     };
     public string ModelName { get; set; } = "v2";
     public int SpecVersion { get; private set; } = 1;
-    public int FeatureCount => SpecVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
+    public int FeatureCount => SpecVersion == 5 ? FeatureExtractorV2.FeatureCountV23 : SpecVersion == 3 ? FeatureExtractorV2.FeatureCountV21 : SpecVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
+    private NavTables? navTables;
+    private string navTablesMap = "";
+    // spec v2.3: the current map's nav tables (data/nav/<map>.bin), reloaded on a map change
+    public void SetMapName(string mapName)
+    {
+        if (mapName == navTablesMap) return;
+        navTablesMap = mapName;
+        navTables = NavTables.Load(Path.Combine(moduleDirectory, "data", "nav", mapName + ".bin"));
+        foreach (var bot in BotsBySlot.Values) if (bot.ExtractorV2 != null) bot.ExtractorV2.Nav = navTables;
+    }
     // v2 inputs gathered from game events during the tick (cleared after extraction)
     private readonly List<int> firedUserIds = new();
     private readonly List<(int Attacker, int Victim, Vector3d Origin, bool Headshot)> deathEvents = new();
@@ -184,7 +201,14 @@ public sealed class MlController : IDisposable
             InstallNativeResolver();
             string dataDirectory = Path.Combine(moduleDirectory, "data");
             Spec = FeatureSpec.Load(Path.Combine(dataDirectory, "features_v1.json"));
-            if (!KnownModels.TryGetValue(ModelName, out var known)) throw new InvalidDataException($"unknown botml_model {ModelName}");
+            (string Sha256, int SpecVersion) known;
+            if (ModelName == "rl")
+            {
+                // rig-only PPO iterations: the trainer writes policy_rl.onnx plus its sha256 and feature spec next to it
+                known = (File.ReadAllText(Path.Combine(dataDirectory, "policy_rl.sha256")).Trim(),
+                         int.Parse(File.ReadAllText(Path.Combine(dataDirectory, "policy_rl.spec")).Trim()));
+            }
+            else if (!KnownModels.TryGetValue(ModelName, out known)) throw new InvalidDataException($"unknown botml_model {ModelName}");
             SpecVersion = known.SpecVersion;
             tierTable = TierParameters.LoadTable(Path.Combine(dataDirectory, $"tiers_{ModelName}.json"), out string tierVersion);
             TierTableVersion = tierVersion;
@@ -252,7 +276,7 @@ public sealed class MlController : IDisposable
         if (!bot.Tier.PerceptionPortedTo(SpecVersion))
             log.Write($"tier {parameters.Name}: reaction delay / crosshair offset are not ported to feature spec v2; slot {bot.Slot} runs without them");
         bot.Extractor = new FeatureExtractor(Spec!, FreeForAll);
-        bot.ExtractorV2 = SpecVersion == 2 ? new FeatureExtractorV2(Spec!, FreeForAll) : null;
+        bot.ExtractorV2 = SpecVersion >= 2 ? new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion == 3, SpecVersion == 5) { Nav = navTables } : null;
         bot.PendingReset = true;
         Telemetry.Track(bot.Slot, bot.TierName);
     }
@@ -309,14 +333,35 @@ public sealed class MlController : IDisposable
         fireList.AddRange(activeFires.Values);
     }
 
+    public void OnHitBy(int victimSlot, int attackerUserId)
+    {
+        if (BotsBySlot.TryGetValue(victimSlot, out var bot)) bot.HitAttackersSinceTick.Add(attackerUserId);
+    }
+
     public void OnDamage(int victimSlot, double damage)
     {
         if (BotsBySlot.TryGetValue(victimSlot, out var bot)) bot.DamageSinceTick += damage;
     }
 
+    public RolloutRecorder? Recorder { get; set; }
+
+    public void OnRewardHit(int attackerSlot, int victimSlot, float damage)
+    {
+        if (BotsBySlot.TryGetValue(attackerSlot, out var attacker) && attacker.IsMl && attackerSlot != victimSlot) attacker.RewardDamageDealt += damage;
+        if (BotsBySlot.TryGetValue(victimSlot, out var victim) && victim.IsMl) victim.RewardDamageTaken += damage;
+    }
+
+    public void OnRewardKill(int attackerSlot) { if (BotsBySlot.TryGetValue(attackerSlot, out var attacker) && attacker.IsMl) attacker.RewardKills += 1; }
+
     public void OnDeath(int victimSlot)
     {
         if (!BotsBySlot.TryGetValue(victimSlot, out var bot) || !bot.IsMl) return;
+        if (Recorder != null && !bot.Degraded)
+        {
+            Recorder.Write(bot.Slot, bot.LifeSerial, serverTick, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty, 0f, 0f, -1, -1, 0, 0, 0, true,
+                bot.RewardKills, bot.RewardDamageDealt, bot.RewardDamageTaken);
+            bot.RewardKills = bot.RewardDamageDealt = bot.RewardDamageTaken = 0;
+        }
         ResetLife(bot);
     }
 
@@ -407,6 +452,7 @@ public sealed class MlController : IDisposable
         {
             bot.FiredSinceTick = false;
             bot.DamageSinceTick = 0;
+            bot.HitAttackersSinceTick.Clear();
         }
         spawnEventUserIds.Clear();
         firedUserIds.Clear();
@@ -589,16 +635,17 @@ public sealed class MlController : IDisposable
             OwnFired = bot.FiredSinceTick,
             OwnDamageTaken = bot.DamageSinceTick,
         };
-        if (SpecVersion == 2)
+        if (SpecVersion >= 2)
         {
+            tickInput.HitsOnOwn = bot.HitAttackersSinceTick;
             tickInput.FiredIds = firedUserIds;
             tickInput.Deaths = deathEvents;
             tickInput.Smokes = smokeList;
             tickInput.Fires = fireList;
         }
-        if (SpecVersion == 2)
+        if (SpecVersion >= 2)
         {
-            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll);
+            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion == 3, SpecVersion == 5) { Nav = navTables };
             bot.ExtractorV2.TraceRequests(tickInput, segments, rays);
         }
         else extractor.TraceRequests(tickInput, segments, rays);
@@ -633,9 +680,9 @@ public sealed class MlController : IDisposable
         }
         bot.RayTicks++;
         var rayDistances = bot.RayDistances;
-        if (SpecVersion == 2)
+        if (SpecVersion >= 2)
         {
-            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll);
+            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion == 3, SpecVersion == 5) { Nav = navTables };
             bot.ExtractorV2.Step(tickInput, enemyLos, rayDistances, bot.Features);
         }
         else extractor.Step(tickInput, enemyLos, rayDistances, bot.Features, bot.SlotEnemyIds);
@@ -651,7 +698,7 @@ public sealed class MlController : IDisposable
         bool inView = false;
         double onsetError = double.NaN;
         bool nearEnemy = false, hiddenAligned = false;
-        bool specTwo = SpecVersion == 2;
+        bool specTwo = SpecVersion >= 2;
         int ownBlock = specTwo ? FeatureExtractorV2.OwnBlockSize : FeatureSpec.OwnBlockSize;
         int slotSize = specTwo ? FeatureExtractorV2.EnemyBlockSize : FeatureSpec.EnemyBlockSize;
         int bearingSinOffset = specTwo ? FeatureExtractorV2.SlotBearingSin : FeatureSpec.SlotBearingSin;
@@ -711,6 +758,7 @@ public sealed class MlController : IDisposable
             job.Intent[botIndex] = (float)bot.Tier!.Intent;
             bot.Tier.FillPreviousAction(job.PreviousAction.AsSpan(botIndex * PolicyModel.PreviousActionSize, PolicyModel.PreviousActionSize));
             job.AnchorScale[botIndex] = (float)bot.Tier.Parameters.AimAnchorScale;
+            job.WeaponIds[botIndex] = snapshotsByUserId.TryGetValue(bot.UserId, out var weaponOwner) ? WeaponVocabulary.Index(weaponOwner.ItemDefinitionIndex) : 0;
             for (int layer = 0; layer < PolicyModel.HiddenLayers; layer++)
                 Array.Copy(bot.Hidden, layer * PolicyModel.HiddenSize, job.Hidden, layer * hiddenStride + botIndex * PolicyModel.HiddenSize, PolicyModel.HiddenSize);
         }
@@ -741,8 +789,19 @@ public sealed class MlController : IDisposable
             CopyRow(outputs.ButtonLogits, botIndex, buttonLogits);
             CopyRow(outputs.IntentLogits, botIndex, intentLogits);
             for (int index = 0; index < uniforms.Length; index++) uniforms[index] = random.NextDouble();
+            float intentIn = (float)bot.Tier!.Intent;
             var action = bot.Tier!.Act(yawLogits, pitchLogits, moveLogits, buttonLogits, intentLogits, uniforms);
             ApplyAction(bot, own, pawn, action);
+            if (Recorder != null)
+            {
+                int buttonBits = (action.ModelFire ? 1 : 0) | (action.Jump ? 2 : 0) | (action.Crouch ? 4 : 0) | (action.Walk ? 8 : 0) | (action.Attack2 ? 16 : 0) | (action.Reload ? 32 : 0);
+                int featureOffset = botIndex * FeatureCount;
+                Recorder.Write(bot.Slot, bot.LifeSerial, serverTick, job.Features.AsSpan(featureOffset, FeatureCount),
+                    job.PreviousAction.AsSpan(botIndex * PolicyModel.PreviousActionSize, PolicyModel.PreviousActionSize), intentIn, job.AnchorScale[botIndex],
+                    action.YawBin, action.PitchBin, action.ModelMoveClass, buttonBits, (int)action.IntentNext, false,
+                    bot.RewardKills, bot.RewardDamageDealt, bot.RewardDamageTaken);
+                bot.RewardKills = bot.RewardDamageDealt = bot.RewardDamageTaken = 0;
+            }
         }
     }
 
@@ -844,7 +903,7 @@ public sealed class MlController : IDisposable
         foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl))
         {
             bot.Extractor = new FeatureExtractor(Spec!, freeForAll);
-            bot.ExtractorV2 = SpecVersion == 2 ? new FeatureExtractorV2(Spec!, freeForAll) : null;
+            bot.ExtractorV2 = SpecVersion >= 2 ? new FeatureExtractorV2(Spec!, freeForAll, SpecVersion == 3, SpecVersion == 5) { Nav = navTables } : null;
             bot.PendingReset = true;
         }
     }

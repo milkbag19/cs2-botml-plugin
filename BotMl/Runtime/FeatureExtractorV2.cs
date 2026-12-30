@@ -17,6 +17,11 @@ public sealed class FeatureExtractorV2
     public const int UtilityBase = KillBase + KillFeedSlots * 6;                        // 127
     public const int RayBase = UtilityBase + 8;                                         // 135
     public const int SoundMemoryTicks = 64, MemoryTicks = 512, KillFeedTicks = 512;
+    // spec v2.1: threat directions appended after the rays (damage indicator for the last 2 hits, newest unseen sound)
+    public const int FeatureCountV21 = FeatureCount + 13, HitSlots = 2, HitIndicatorTicks = 128, ThreatBase = FeatureCount;
+    public const int FeatureCountV23 = FeatureCount + 27, NavBase = FeatureCount;   // spec v2.3: navigation + known angles
+    public NavTables? Nav { get; set; }   // spec v2.3 tables of the current map (null: the block stays zero)
+    public bool NavFeatures { get; }
     public const double FootstepMinSpeed = 135.0, SmokeRadiusUnits = 144.0, UtilityRangeUnits = 2048.0;
     public const double FlashScaleSeconds = 5.0, MoneyScale = 16000.0, AliveTeammateScale = 4.0, AliveEnemyScale = 10.0;
     public static readonly double[] SoundRangeUnits = { 1100.0, 2500.0, 800.0 };   // footstep, gunshot, other
@@ -28,6 +33,8 @@ public sealed class FeatureExtractorV2
 
     private readonly FeatureSpec spec;
     public bool FreeForAll { get; }
+    public bool ThreatFeatures { get; }
+    private readonly List<(int Tick, Vector3d AttackerEye)> hits = new();
     private int? lastShotTick;
     private readonly List<(int Tick, double Amount)> damageEvents = new();
     private readonly Dictionary<int, int> visibleTicks = new();
@@ -45,10 +52,12 @@ public sealed class FeatureExtractorV2
     private readonly List<(int Emitter, int Channel)> staleSounds = new();
     private readonly double[] loudness = new double[SoundChannels * SoundSectors];
 
-    public FeatureExtractorV2(FeatureSpec spec, bool freeForAll)
+    public FeatureExtractorV2(FeatureSpec spec, bool freeForAll, bool threatFeatures = false, bool navFeatures = false)
     {
+        NavFeatures = navFeatures;
         this.spec = spec;
         FreeForAll = freeForAll;
+        ThreatFeatures = threatFeatures;
         helper = new TraceRequestHelper(spec, freeForAll);
     }
 
@@ -61,6 +70,7 @@ public sealed class FeatureExtractorV2
         previousState.Clear();
         sounds.Clear();
         killFeed.Clear();
+        hits.Clear();
     }
 
     private bool IsEnemy(PlayerSnapshot own, PlayerSnapshot other) => other.PlayerId != own.PlayerId && (FreeForAll || other.Team != own.Team);
@@ -350,6 +360,58 @@ public sealed class FeatureExtractorV2
 
         for (int rayIndex = 0; rayIndex < FeatureSpec.RayCount; rayIndex++)
             features[RayBase + rayIndex] = (float)(Math.Min(rayHitDistances[rayIndex], FeatureSpec.RayMaxDistance) / FeatureSpec.RayMaxDistance);
+        if (NavFeatures)
+        {
+            if (Nav != null) Nav.Features(own, features.AsSpan(NavBase, 27));
+            else Array.Clear(features, NavBase, 27);
+            return;
+        }
+        if (!ThreatFeatures) return;
+
+        foreach (int attackerId in tickInput.HitsOnOwn)
+        {
+            if (attackerId == own.PlayerId) continue;
+            foreach (var other in tickInput.Others)
+                if (other.PlayerId == attackerId) { hits.Add((tick, other.Eye())); break; }
+        }
+        hits.RemoveAll(hit => hit.Tick <= tick - HitIndicatorTicks);
+        while (hits.Count > HitSlots) hits.RemoveAt(0);
+        for (int slot = 0; slot < hits.Count; slot++)
+        {
+            var (hitTick, attackerEye) = hits[hits.Count - 1 - slot];
+            var (bearing, _, _) = Egocentric(ownEye, own.Yaw, own.Pitch, attackerEye);
+            int slotBase = ThreatBase + slot * 4;
+            features[slotBase] = 1f;
+            features[slotBase + 1] = (float)((double)(tick - hitTick) / HitIndicatorTicks);
+            features[slotBase + 2] = (float)Math.Sin(bearing * Math.PI / 180.0);
+            features[slotBase + 3] = (float)Math.Cos(bearing * Math.PI / 180.0);
+        }
+        bool haveThreat = false;
+        int newestTick = 0;
+        double newestBearing = 0, newestDistance = 0;
+        foreach (var ((emitter, channel), (soundTick, origin)) in sounds.OrderBy(pair => pair.Key))
+        {
+            if (channel == 2 || (visible.TryGetValue(emitter, out var state) && state.Visible)) continue;
+            double channelRange = SoundRangeUnits[channel];
+            var (bearing, _, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, new Vector3d(origin.X, origin.Y, origin.Z + FeatureSpec.EyeHeightStanding));
+            if (distance >= channelRange) continue;
+            if (!haveThreat || soundTick > newestTick || (soundTick == newestTick && distance < newestDistance))
+            {
+                haveThreat = true;
+                newestTick = soundTick;
+                newestBearing = bearing;
+                newestDistance = distance;
+            }
+        }
+        if (haveThreat)
+        {
+            int threatBase = ThreatBase + HitSlots * 4;
+            features[threatBase] = 1f;
+            features[threatBase + 1] = (float)Math.Sin(newestBearing * Math.PI / 180.0);
+            features[threatBase + 2] = (float)Math.Cos(newestBearing * Math.PI / 180.0);
+            features[threatBase + 3] = (float)Math.Min(newestDistance / FeatureSpec.DistanceScale, FeatureSpec.DistanceClip);
+            features[threatBase + 4] = (float)((double)(tick - newestTick) / SoundMemoryTicks);
+        }
     }
 
     // Reuses the v1 extractor for the identical trace requests.

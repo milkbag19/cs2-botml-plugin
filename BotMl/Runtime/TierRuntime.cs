@@ -166,9 +166,9 @@ public sealed class TierRuntime
     // Step 2: reaction delay, then the per-life crosshair offset. Reads raw features, writes perceived (both length 87).
     public void Perceive(ReadOnlySpan<double> features, Span<double> perceived)
     {
-        if (SpecVersion == 2)
+        if (SpecVersion >= 2)
         {
-            for (int index = 0; index < FeatureExtractorV2.FeatureCount; index++) perceived[index] = features[index];
+            for (int index = 0; index < Math.Min(features.Length, perceived.Length); index++) perceived[index] = features[index];
             EnemyInView = false;
             for (int slot = 0; slot < FeatureExtractorV2.EnemySlots; slot++)
                 if (features[FeatureExtractorV2.OwnBlockSize + slot * FeatureExtractorV2.EnemyBlockSize + FeatureExtractorV2.SlotVisible] > 0.5) EnemyInView = true;
@@ -179,7 +179,7 @@ public sealed class TierRuntime
     }
 
     public bool PerceptionPortedTo(int specVersion) =>
-        specVersion != 2 || (Parameters.ReactionDelayTicks == 0 && Parameters.CrosshairOffsetVerticalMeanUnits == 0 &&
+        specVersion < 2 || (Parameters.ReactionDelayTicks == 0 && Parameters.CrosshairOffsetVerticalMeanUnits == 0 &&
                              Parameters.CrosshairOffsetVerticalSdUnits == 0 && Parameters.CrosshairOffsetHorizontalSdUnits == 0);
 
     // learn/tiers.py enemy_in_view: a present slot with head or chest LOS whose head is inside the view frustum.

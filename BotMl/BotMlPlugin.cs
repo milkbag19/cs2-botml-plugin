@@ -43,7 +43,7 @@ namespace BotMl;
 public sealed class BotMlPlugin : BasePlugin
 {
     public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.3.3";
+    public override string ModuleVersion => "0.3.4";
     public override string ModuleAuthor => "cs2-botml";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
@@ -93,6 +93,7 @@ public sealed class BotMlPlugin : BasePlugin
     public FakeConVar<int> PrefixModelCvar = new("botml_prefix_model", "show the loaded model in the tag, e.g. [AI v4] Pro (1)", 1);
     public FakeConVar<float> TickBudgetCvar = new("botml_tick_budget_ms", "game-thread ML cost per tick that counts as over budget (64 ticks in a row degrade one bot)", 2.0f);
     public FakeConVar<string> ModelCvar = new("botml_model", "policy files to load: v2 (feature spec v1, default) or v3 (feature spec v2, human-perception inputs; rig only)", "v2");
+    public FakeConVar<int> RolloutRecordCvar = new("botml_rollout_record", "private rig only: log learned-bot transitions to rollouts/ for PPO (needs sv_lan 1)", 0);
     public FakeConVar<int> ScenarioEnableCvar = new("botml_scenario_enable", "private rig only: allow the demo-scenario evaluation commands (needs sv_lan 1)", 0);
     private ScenarioRunner? scenario;
     private long namedDegradeEvents;
@@ -220,7 +221,11 @@ public sealed class BotMlPlugin : BasePlugin
             if (scenario?.Running == true && hurtVictim != null && hurtVictim.IsValid)
                 scenario.OnHurt(hurtAttacker != null && hurtAttacker.IsValid ? hurtAttacker.Slot : -1, hurtVictim.Slot, gameEvent.DmgHealth);
             if (ml != null && hurtVictim != null && hurtVictim.IsValid) ml.OnDamage(hurtVictim.Slot, gameEvent.DmgHealth);
+            if (ml != null && hurtVictim != null && hurtVictim.IsValid && hurtAttacker != null && hurtAttacker.IsValid && hurtAttacker.UserId is int hurtAttackerUserId)
+                ml.OnHitBy(hurtVictim.Slot, hurtAttackerUserId);
             if (ml != null && hurtAttacker != null && hurtAttacker.IsValid && hurtAttacker != hurtVictim) ml.Telemetry.OnHit(hurtAttacker.Slot, gameEvent.DmgHealth);
+            if (ml?.Recorder != null && hurtVictim != null && hurtVictim.IsValid)
+                ml.OnRewardHit(hurtAttacker != null && hurtAttacker.IsValid ? hurtAttacker.Slot : -1, hurtVictim.Slot, gameEvent.DmgHealth);
             return HookResult.Continue;
         });
         RegisterEventHandler<EventPlayerDeath>((gameEvent, _) =>
@@ -247,6 +252,7 @@ public sealed class BotMlPlugin : BasePlugin
                 ml.Telemetry.OnDeath(victim.Slot);
                 ml.OnDeath(victim.Slot);
                 if (attacker != null && attacker.IsValid && attacker != victim) ml.Telemetry.OnKill(attacker.Slot, gameEvent.Headshot);
+                if (attacker != null && attacker.IsValid && attacker != victim) ml.OnRewardKill(attacker.Slot);
             }
             return HookResult.Continue;
         });
@@ -377,6 +383,7 @@ public sealed class BotMlPlugin : BasePlugin
     public override void Unload(bool hotReload)
     {
         ReleaseEverything("unload");
+        ml?.Recorder?.Dispose();
         ml?.Dispose();
         log?.Dispose();
     }
@@ -436,6 +443,7 @@ public sealed class BotMlPlugin : BasePlugin
         if (ml != null)
         {
             ml.MapId = BotMl.Runtime.FeatureSpec.MapIdFor(mapName);
+            ml.SetMapName(mapName);
             ml.BotsBySlot.Clear();
             ml.ResetReadback();
             ml.BudgetGraceTicks = 640;
@@ -542,7 +550,8 @@ public sealed class BotMlPlugin : BasePlugin
         bool controlling = selfTest?.Running == true || subtickTest?.Running == true || soakBotCount > 0;
         if (ml != null)
         {
-            if (ModelCvar.Value != ml.ModelName && MlController.KnownModels.ContainsKey(ModelCvar.Value))
+            if (ModelCvar.Value != ml.ModelName && (MlController.KnownModels.ContainsKey(ModelCvar.Value)
+                || (ModelCvar.Value == "rl" && ConVar<bool>.Find("sv_lan")?.Value == true && File.Exists(Path.Combine(ModuleDirectory, "data", "policy_rl.onnx")))))
             {
                 Log($"botml_model {ml.ModelName} -> {ModelCvar.Value}: reloading");
                 ml.ModelName = ModelCvar.Value;
@@ -561,6 +570,19 @@ public sealed class BotMlPlugin : BasePlugin
             ml.RayStride = RayStrideCvar.Value;
             ml.DegradeOnBudget = DegradeCvar.Value != 0;
             ml.TickCostLimitMilliseconds = Math.Clamp(TickBudgetCvar.Value, 0.5, 12.0);
+            bool recordWanted = RolloutRecordCvar.Value != 0 && ConVar<bool>.Find("sv_lan")?.Value == true && GameState.HumanCount() == 0 && ml.Loaded;
+            if (recordWanted && (ml.Recorder == null || ml.Recorder.FeatureCount != ml.FeatureCount))
+            {
+                ml.Recorder?.Dispose();
+                ml.Recorder = new RolloutRecorder(Path.Combine(ModuleDirectory, "rollouts"), ml.FeatureCount, ml.ModelName);
+                Log($"rollout recording on: features={ml.FeatureCount} model={ml.ModelName}");
+            }
+            else if (!recordWanted && ml.Recorder != null)
+            {
+                Log($"rollout recording off: {ml.Recorder.Records} records");
+                ml.Recorder.Dispose();
+                ml.Recorder = null;
+            }
             ml.MoveTemperatureScale = MoveTemperatureScaleCvar.Value;
             ml.ShareHeadLos = ShareHeadLosCvar.Value != 0;
             try

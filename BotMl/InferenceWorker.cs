@@ -6,11 +6,12 @@ namespace BotMl;
 public sealed class InferenceJob
 {
     public int Bots;
-    public float[] Features = new float[16 * FeatureExtractorV2.FeatureCount];
+    public float[] Features = new float[16 * FeatureExtractorV2.FeatureCountV23];
     public long[] MapIds = new long[16];
     public float[] Intent = new float[16];
     public float[] PreviousAction = new float[16 * PolicyModel.PreviousActionSize];
     public float[] AnchorScale = new float[16];
+    public long[] WeaponIds = new long[16];   // exact weapon vocabulary index per bot (WeaponVocabulary)
     public float[] Hidden = new float[PolicyModel.HiddenLayers * 16 * PolicyModel.HiddenSize];
     public readonly List<(int Slot, int LifeSerial)> BotKeys = new();
     public readonly PolicyOutputs Outputs = new();
@@ -21,18 +22,19 @@ public sealed class InferenceJob
     {
         if (MapIds.Length >= bots) return;
         int capacity = Math.Max(bots, MapIds.Length * 2);
-        Features = new float[capacity * FeatureExtractorV2.FeatureCount];
+        Features = new float[capacity * FeatureExtractorV2.FeatureCountV23];
         MapIds = new long[capacity];
         Intent = new float[capacity];
         PreviousAction = new float[capacity * PolicyModel.PreviousActionSize];
         AnchorScale = new float[capacity];
+        WeaponIds = new long[capacity];
         Hidden = new float[PolicyModel.HiddenLayers * capacity * PolicyModel.HiddenSize];
     }
 
     public void Run(PolicyModel model)
     {
         Error = null;
-        try { model.Run(Bots, Features, MapIds, PreviousAction, Intent, Hidden, AnchorScale, Outputs); }
+        try { model.Run(Bots, Features, MapIds, PreviousAction, Intent, Hidden, AnchorScale, Outputs, WeaponIds); }
         catch (Exception error) { Error = $"{error.GetType().Name}: {error.Message}"; }
     }
 }

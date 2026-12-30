@@ -58,6 +58,7 @@ public sealed class TickInput
     public List<(int Attacker, int Victim, Vector3d Origin, bool Headshot)> Deaths = new();   // v2: player_death this tick
     public List<Vector3d> Smokes = new();                                                    // v2: active smoke centres
     public List<Vector3d> Fires = new();                                                     // v2: active molotov centres
+    public List<int> HitsOnOwn = new();                                                      // v2.1: attackers of hits on own this tick
 }
 
 public struct EnemySegment
