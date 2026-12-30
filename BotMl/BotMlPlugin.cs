@@ -43,7 +43,7 @@ namespace BotMl;
 public sealed class BotMlPlugin : BasePlugin
 {
     public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.3.1";
+    public override string ModuleVersion => "0.3.2";
     public override string ModuleAuthor => "cs2-botml";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
@@ -93,6 +93,7 @@ public sealed class BotMlPlugin : BasePlugin
     public FakeConVar<string> ModelCvar = new("botml_model", "policy files to load: v2 (feature spec v1, default) or v3 (feature spec v2, human-perception inputs; rig only)", "v2");
     public FakeConVar<int> ScenarioEnableCvar = new("botml_scenario_enable", "private rig only: allow the demo-scenario evaluation commands (needs sv_lan 1)", 0);
     private ScenarioRunner? scenario;
+    private long namedDegradeEvents;
     public FakeConVar<string> MixCvar = new("botml_mix", "tier shares of the ML bots, e.g. pro:10,25k:15,20k:25,avg:50", "pro:10,25k:15,20k:25,avg:50");
     public FakeConVar<string> MixCountsCvar = new("botml_mix_counts", "absolute ML bot counts pro,25k,20k,avg (empty = use botml_mix)", "");
     public FakeConVar<int> MlQuotaCvar = new("botml_ml_quota", "ML bots when botml_mix is used (-1 = every bot)", -1);
@@ -100,7 +101,7 @@ public sealed class BotMlPlugin : BasePlugin
     public FakeConVar<int> PrefixCvar = new("botml_prefix", "tier name tag [AI] Pro/[AI] 25k/[AI] 20k/[AI] Avg (1) or none (0)", 1);
     public FakeConVar<int> RebalanceCvar = new("botml_rebalance", "kick a surplus-tier bot to restore the mix (1)", 1);
     public FakeConVar<int> InferThreadsCvar = new("botml_infer_threads", "ONNX intra-op threads", 1);
-    public FakeConVar<int> InferAsyncCvar = new("botml_infer_async", "run inference on a worker thread with a one-tick action delay (1)", 0);
+    public FakeConVar<int> InferAsyncCvar = new("botml_infer_async", "run inference on a worker thread with a one-tick action delay (1, default since 0.3.2)", 1);
     public FakeConVar<int> TelemetrySecondsCvar = new("botml_telemetry_seconds", "per-tier telemetry log interval (0 = off)", 60);
     public FakeConVar<int> RayStrideCvar = new("botml_ray_stride", "trace eye/knee rays on alternate ticks (2) or every tick (1)", 2);
     public FakeConVar<int> ShareHeadLosCvar = new("botml_los_share", "trace each eye-to-eye pair once per tick (1)", 1);
@@ -561,6 +562,11 @@ public sealed class BotMlPlugin : BasePlugin
             {
                 if (serverTick % 16 == 0) UpdateBotRegistry();
                 ml.Tick(serverTick, controllerApi);
+                if (ml.DegradeEvents != namedDegradeEvents)
+                {
+                    namedDegradeEvents = ml.DegradeEvents;
+                    foreach (var bot in ml.BotsBySlot.Values) ApplyName(bot);
+                }
                 if (scenario?.Running == true) scenario.Tick();
             }
             catch (Exception error)
@@ -1037,6 +1043,7 @@ public sealed class BotMlPlugin : BasePlugin
         bool learned = bot.IsMl && !bot.Degraded && ml != null && ml.Driving;
         string wanted = PrefixCvar.Value == 0 ? bot.BaseName
             : learned ? TierMix.Prefixes[bot.TierName] + bot.BaseName
+            : bot.IsMl && bot.Degraded ? TierMix.FallbackPrefix + bot.BaseName
             : NativePrefixCvar.Value != 0 ? TierMix.NativePrefix + bot.BaseName
             : bot.BaseName;
         if (controller.PlayerName == wanted) return;

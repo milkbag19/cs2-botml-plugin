@@ -68,6 +68,7 @@ public sealed class MlController : IDisposable
     private readonly List<int> firedUserIds = new();
     private readonly List<(int Attacker, int Victim, Vector3d Origin, bool Headshot)> deathEvents = new();
     private readonly Dictionary<int, Vector3d> activeSmokes = new(), activeFires = new();
+    private readonly List<Vector3d> smokeList = new(), fireList = new();   // refreshed once per tick from the two maps
     private const double TickCostLimitMilliseconds = 2.0;
     private const int TickCostLimitRun = 64;
     private const int ReadbackSampleTicks = 128;
@@ -293,9 +294,17 @@ public sealed class MlController : IDisposable
     public void OnAnyFire(int userId) => firedUserIds.Add(userId);
     public void OnDeathEvent(int attackerUserId, int victimUserId, Vector3d victimOrigin, bool headshot) =>
         deathEvents.Add((attackerUserId, victimUserId, victimOrigin, headshot));
-    public void OnSmoke(int entityId, Vector3d centre, bool started) { if (started) activeSmokes[entityId] = centre; else activeSmokes.Remove(entityId); }
-    public void OnFireVolume(int entityId, Vector3d centre, bool started) { if (started) activeFires[entityId] = centre; else activeFires.Remove(entityId); }
-    public void ClearVolumes() { activeSmokes.Clear(); activeFires.Clear(); }
+    public void OnSmoke(int entityId, Vector3d centre, bool started) { if (started) activeSmokes[entityId] = centre; else activeSmokes.Remove(entityId); RefreshVolumeLists(); }
+    public void OnFireVolume(int entityId, Vector3d centre, bool started) { if (started) activeFires[entityId] = centre; else activeFires.Remove(entityId); RefreshVolumeLists(); }
+    public void ClearVolumes() { activeSmokes.Clear(); activeFires.Clear(); RefreshVolumeLists(); }
+
+    private void RefreshVolumeLists()
+    {
+        smokeList.Clear();
+        smokeList.AddRange(activeSmokes.Values);
+        fireList.Clear();
+        fireList.AddRange(activeFires.Values);
+    }
 
     public void OnDamage(int victimSlot, double damage)
     {
@@ -579,8 +588,8 @@ public sealed class MlController : IDisposable
         {
             tickInput.FiredIds = firedUserIds;
             tickInput.Deaths = deathEvents;
-            tickInput.Smokes = activeSmokes.Values.ToList();
-            tickInput.Fires = activeFires.Values.ToList();
+            tickInput.Smokes = smokeList;
+            tickInput.Fires = fireList;
         }
         extractor.TraceRequests(tickInput, segments, rays);
         enemyLos.Clear();

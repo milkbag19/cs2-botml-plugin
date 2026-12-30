@@ -11,6 +11,7 @@ public static class TierMix
     };
     // Bots the learned policy is not driving (stock AI, or a learned bot handed back to stock AI).
     public const string NativePrefix = "[AI] Stock ";
+    public const string FallbackPrefix = "[AI] Fallback ";   // a learned bot handed back to native AI (over budget, fault)
     // Tags written by earlier plugin versions, still stripped so a hot reload never stacks two tags.
     private static readonly string[] LegacyPrefixes = { "[PRO] ", "[25K] ", "[20K] ", "[AVG] " };
 
