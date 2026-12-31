@@ -65,7 +65,7 @@ public sealed class MlController : IDisposable
         ["rl12"] = ("7484f80abb87f72d137bfe8421d33ae28b2d66cd40b282337eeb0737e346d9cc", 2),   // PPO iteration auto12 from v4 (frozen copy of rl)
         ["v9"] = ("V9_SHA256_PLACEHOLDER", 6),   // spec v2.4 = v2.3 + threat directions (inputs only), v7 recipe
         ["v8"] = ("V8_SHA256_PLACEHOLDER", 5),   // v7 + exact-weapon embedding with balanced weapon sampling
-        ["v7"] = ("V7_SHA256_PLACEHOLDER", 5),   // spec v2.3 (navigation + known angles), v4 recipe
+        ["v7"] = ("e7c5025180cd97fe074ba4f6c6404d7cb56439cf8a7524a95c4d4bb09844ecbc", 5),   // spec v2.3 (navigation + known angles), v4 recipe
         ["v6"] = ("0da24d529845120567e9425888f130f043282a54a2b44786fc97d8458bc375b6", 3),   // spec v2.1 (threat directions) + DART + spray + threat weighting, 204 demos
         ["v5"] = ("6345e400d55c41b892e2dd434b9240ae8dd0495b8ee4507634fdcc33ffd7c626", 2),   // v4 recipe + spray weighting, 204 demos
     };
