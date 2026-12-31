@@ -73,6 +73,9 @@ public sealed class MlController : IDisposable
     // no hidden-player information for any spec-2.x model (kill feed without unseen positions, sounds only when audible
     // at emission); botml_strict_perception, applied to extractors built after a change (spawns, model loads)
     public bool StrictPerception { get; set; } = true;
+    public double HearRadiusCap { get; set; }   // botml_hear_radius (0 = natural ranges)
+    public double HearMinVolume { get; set; }   // botml_hear_min_volume_dm in deathmatch (0 = off)
+    public long SoundsHeard;                    // sounds stored by learned bots' extractors (telemetry)
     public string DisplayVersion { get; private set; } = "v2";   // G.M.P from data/manifest_<id>.json (model/REGISTRY.md), else the id
     public int SpecVersion { get; private set; } = 1;
     public int FeatureCount => SpecVersion == 6 ? FeatureExtractorV2.FeatureCountV24 : SpecVersion == 5 ? FeatureExtractorV2.FeatureCountV23 : SpecVersion == 3 ? FeatureExtractorV2.FeatureCountV21 : SpecVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
@@ -695,7 +698,11 @@ public sealed class MlController : IDisposable
         if (SpecVersion >= 2)
         {
             bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 };
+            bot.ExtractorV2.HearRadiusCap = HearRadiusCap;
+            bot.ExtractorV2.HearMinVolume = HearMinVolume;
+            long storedBefore = bot.ExtractorV2.SoundsStored;
             bot.ExtractorV2.Step(tickInput, enemyLos, rayDistances, bot.Features);
+            SoundsHeard += bot.ExtractorV2.SoundsStored - storedBefore;
         }
         else extractor.Step(tickInput, enemyLos, rayDistances, bot.Features, bot.SlotEnemyIds);
         for (int index = 0; index < FeatureCount; index++) bot.RawFeatures[index] = bot.Features[index];

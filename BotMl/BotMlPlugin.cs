@@ -43,7 +43,7 @@ namespace BotMl;
 public sealed class BotMlPlugin : BasePlugin
 {
     public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.3.6";
+    public override string ModuleVersion => "0.3.7";
     public override string ModuleAuthor => "cs2-botml";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
@@ -83,6 +83,7 @@ public sealed class BotMlPlugin : BasePlugin
     private long profileDriftEvents;
     private string? forcedLoadout;
     private DmLoadout? dmLoadout;
+    private long soundsWindowStart, soundsWindowStartTick;
     private string currentMapName = "";
     private long loadoutsGiven;
     private string? mixConfigName;
@@ -93,6 +94,8 @@ public sealed class BotMlPlugin : BasePlugin
     // ---- P4 learned runtime ----
     public FakeConVar<int> MlEnabledCvar = new("botml_ml", "learned-bot control on (1) or off (0)", 1);
     public FakeConVar<int> StrictPerceptionCvar = new("botml_strict_perception", "learned bots get no hidden-player information (kill feed without unseen positions, sounds only when audible when made)", 1);
+    public FakeConVar<int> HearRadiusCvar = new("botml_hear_radius", "learned bots drop sounds farther than this (units; 0 = natural game ranges)", 0);
+    public FakeConVar<float> HearMinVolumeDmCvar = new("botml_hear_min_volume_dm", "deathmatch: learned bots drop sounds whose perceived volume (type loudness x distance falloff) is below this (0 = off)", 0.2f);
     public FakeConVar<int> DmLoadoutCvar = new("botml_dm_loadout", "deathmatch: learned bots get a primary + secondary drawn from the pros' weapon time per map and side at each spawn", 1);
     public FakeConVar<int> PrefixModelCvar = new("botml_prefix_model", "show the loaded model in the tag, e.g. [AI v4] Pro (1)", 1);
     public FakeConVar<float> TickBudgetCvar = new("botml_tick_budget_ms", "game-thread ML cost per tick that counts as over budget (64 ticks in a row degrade one bot)", 2.0f);
@@ -559,7 +562,11 @@ public sealed class BotMlPlugin : BasePlugin
             if (serverTick % 320 == 0) WriteStatusFile();
             return;
         }
-        if (ml != null) ml.StrictPerception = StrictPerceptionCvar.Value != 0;
+        if (ml != null)
+        {
+            ml.StrictPerception = StrictPerceptionCvar.Value != 0;
+            if (serverTick % 64 == 0) { ml.HearRadiusCap = HearRadiusCvar.Value; ml.HearMinVolume = IsDeathmatch() ? HearMinVolumeDmCvar.Value : 0.0; }
+        }
         bool controlling = selfTest?.Running == true || subtickTest?.Running == true || soakBotCount > 0;
         if (ml != null)
         {
@@ -938,9 +945,12 @@ public sealed class BotMlPlugin : BasePlugin
 
     private void Status()
     {
-        Log($"status model={ml?.ModelName} version={ml?.DisplayVersion} strict={StrictPerceptionCvar.Value} api={(controllerApi != null ? controllerApi.ApiVersion.ToString() : "none")} drivers={driversBySlot.Count} " +
+        double learnedMinutes = Math.Max(1e-6, (serverTick - soundsWindowStartTick) / 64.0 / 60.0) * Math.Max(1, ml?.BotsBySlot.Values.Count(bot => bot.IsMl) ?? 1);
+        Log($"status model={ml?.ModelName} version={ml?.DisplayVersion} strict={StrictPerceptionCvar.Value} hear_cap={ml?.HearRadiusCap ?? 0} hear_min_volume={ml?.HearMinVolume ?? 0:F2} sounds_heard_per_min={((ml?.SoundsHeard ?? 0) - soundsWindowStart) / learnedMinutes:F1} api={(controllerApi != null ? controllerApi.ApiVersion.ToString() : "none")} drivers={driversBySlot.Count} " +
             $"locked={driversBySlot.Values.Count(driver => driver.HasLock)} soak_bots={soakBotCount} selftest={selfTest?.Running} " +
             $"control_cost_total[{controlCost.DescribeTotals()}] weapon_fire={weaponFireEvents} jumps={jumpEvents} keepalive={keepAliveStrategy}");
+        soundsWindowStart = ml?.SoundsHeard ?? 0;
+        soundsWindowStartTick = serverTick;
         if (ml != null)
             Log($"status ml enabled={ml.Enabled} loaded={ml.Loaded} load_error=\"{ml.LoadError}\" signatures={(controllerApi != null ? "api_resolved" : "api_missing")} " +
                 $"hooks={ml.HooksStatus} model_sha256={ml.Model?.Sha256 ?? "none"} tiers={ml.TierTableVersion} " +

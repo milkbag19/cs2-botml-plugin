@@ -38,6 +38,23 @@ public sealed class FeatureExtractorV2
     public bool ThreatFeatures { get; }
     // spec v2.4: no hidden-player information (sounds stored only when audible at emission, no enemy kill-feed positions)
     public bool StrictPerception { get; init; }
+    // hearing-radius cap in units (0 = natural ranges): sounds farther than the cap are dropped (only removes information;
+    // loudness keeps the natural range so the inputs stay in the trained distribution). botml_hear_radius[_dm].
+    public double HearRadiusCap { get; set; }
+    public long SoundsStored { get; private set; }   // telemetry: sounds stored (heard) by this extractor
+    private bool WithinCap(double distance) => HearRadiusCap <= 0 || distance < HearRadiusCap;
+    // perceived-volume threshold (0 = off; botml_hear_min_volume_dm): volume = base loudness of the sound type x (1 - distance /
+    // natural range). Base: AWP 1.3, rifles/SMGs/heavy 1.0, pistols 0.8, suppressed M4A1-S/USP-S 0.35, footsteps 1.0 (1100 u range),
+    // jump/land/reload/switch 0.6 (800 u). Wall occlusion is not modelled yet (needs a trace per sound).
+    public double HearMinVolume { get; set; }
+    public static double BaseLoudness(int channel, int itemDefinitionIndex) => channel switch
+    {
+        0 => 1.0,
+        2 => 0.6,
+        _ => itemDefinitionIndex switch { 9 => 1.3, 60 or 61 => 0.35, 1 or 2 or 3 or 4 or 30 or 32 or 36 or 63 or 64 => 0.8, _ => 1.0 },
+    };
+    public static double PerceivedVolume(int channel, int itemDefinitionIndex, double distance) =>
+        BaseLoudness(channel, itemDefinitionIndex) * Math.Max(0.0, 1.0 - distance / SoundRangeUnits[channel]);
     private readonly List<(int Tick, Vector3d AttackerEye)> hits = new();
     private int? lastShotTick;
     private readonly List<(int Tick, double Amount)> damageEvents = new();
@@ -136,17 +153,23 @@ public sealed class FeatureExtractorV2
             previousState[other.PlayerId] = current;
             if (!IsEnemy(own, other)) continue;
             double soundDistance = StrictPerception ? Egocentric(own.Eye(), own.Yaw, own.Pitch, new Vector3d(other.Origin.X, other.Origin.Y, other.Origin.Z + FeatureSpec.EyeHeightStanding)).Distance : 0.0;
-            bool Heard(int channel) => !StrictPerception || soundDistance < SoundRangeUnits[channel];
+            double capDistance = HearRadiusCap > 0 || HearMinVolume > 0 ? Egocentric(own.Eye(), own.Yaw, own.Pitch, new Vector3d(other.Origin.X, other.Origin.Y, other.Origin.Z + FeatureSpec.EyeHeightStanding)).Distance : 0.0;
+            bool Heard(int channel)
+            {
+                bool heard = (!StrictPerception || soundDistance < SoundRangeUnits[channel]) && WithinCap(capDistance)
+                             && (HearMinVolume <= 0 || PerceivedVolume(channel, other.ItemDefinitionIndex, capDistance) >= HearMinVolume);
+                return heard;
+            }
             double speed = Math.Sqrt(other.Velocity.X * other.Velocity.X + other.Velocity.Y * other.Velocity.Y);
             if (Heard(0) && !other.IsAirborne && speed >= FootstepMinSpeed && !other.IsWalking && other.DuckAmount < 0.5)
-                sounds[(other.PlayerId, 0)] = (tickInput.Tick, other.Origin);
-            if (Heard(1) && tickInput.FiredIds.Contains(other.PlayerId)) sounds[(other.PlayerId, 1)] = (tickInput.Tick, other.Origin);
+                { sounds[(other.PlayerId, 0)] = (tickInput.Tick, other.Origin); SoundsStored++; }
+            if (Heard(1) && tickInput.FiredIds.Contains(other.PlayerId)) { sounds[(other.PlayerId, 1)] = (tickInput.Tick, other.Origin); SoundsStored++; }
             if (hadPrevious)
             {
                 bool jumpedOrLanded = previous.Airborne != current.IsAirborne;
                 bool reloaded = current.ItemDefinitionIndex == previous.Item && current.ClipAmmo > previous.Clip;
                 bool switched = current.ItemDefinitionIndex != previous.Item;
-                if (Heard(2) && (jumpedOrLanded || reloaded || switched)) sounds[(other.PlayerId, 2)] = (tickInput.Tick, other.Origin);
+                if (Heard(2) && (jumpedOrLanded || reloaded || switched)) { sounds[(other.PlayerId, 2)] = (tickInput.Tick, other.Origin); SoundsStored++; }
             }
         }
         staleSounds.Clear();
@@ -303,7 +326,7 @@ public sealed class FeatureExtractorV2
         {
             double channelRange = SoundRangeUnits[channel];
             var (bearing, _, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, new Vector3d(origin.X, origin.Y, origin.Z + FeatureSpec.EyeHeightStanding));
-            if (distance >= channelRange) continue;
+            if (distance >= channelRange || !WithinCap(distance)) continue;
             double value = (1.0 - (double)(tick - soundTick) / SoundMemoryTicks) * (1.0 - distance / channelRange);
             int index = channel * SoundSectors + SoundSector(bearing);
             loudness[index] = Math.Max(loudness[index], value);
@@ -401,7 +424,7 @@ public sealed class FeatureExtractorV2
             if (channel == 2 || (visible.TryGetValue(emitter, out var state) && state.Visible)) continue;
             double channelRange = SoundRangeUnits[channel];
             var (bearing, _, distance) = Egocentric(ownEye, own.Yaw, own.Pitch, new Vector3d(origin.X, origin.Y, origin.Z + FeatureSpec.EyeHeightStanding));
-            if (distance >= channelRange) continue;
+            if (distance >= channelRange || !WithinCap(distance)) continue;
             if (!haveThreat || soundTick > newestTick || (soundTick == newestTick && distance < newestDistance))
             {
                 haveThreat = true;
