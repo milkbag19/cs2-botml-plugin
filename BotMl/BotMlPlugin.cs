@@ -43,7 +43,7 @@ namespace BotMl;
 public sealed class BotMlPlugin : BasePlugin
 {
     public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.3.8";
+    public override string ModuleVersion => "0.4.1";
     public override string ModuleAuthor => "cs2-botml";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
@@ -100,6 +100,8 @@ public sealed class BotMlPlugin : BasePlugin
     public FakeConVar<int> PrefixModelCvar = new("botml_prefix_model", "show the loaded model in the tag, e.g. [AI v4] Pro (1)", 1);
     public FakeConVar<float> TickBudgetCvar = new("botml_tick_budget_ms", "game-thread ML cost per tick that counts as over budget (64 ticks in a row degrade one bot)", 2.0f);
     public FakeConVar<string> ModelCvar = new("botml_model", "policy files to load: v2 (feature spec v1, default) or v3 (feature spec v2, human-perception inputs; rig only)", "v2");
+    public FakeConVar<string> ModelMixCvar = new("botml_model_mix", "several models side by side, e.g. \"v8:1,v10e7:1\" = a ratio over the learned bots (empty = botml_model alone)", "");
+    private string rejectedModelMix = "";
     public FakeConVar<int> RolloutRecordCvar = new("botml_rollout_record", "private rig only: log learned-bot transitions to rollouts/ for PPO (needs sv_lan 1)", 0);
     public FakeConVar<int> ScenarioEnableCvar = new("botml_scenario_enable", "private rig only: allow the demo-scenario evaluation commands (needs sv_lan 1)", 0);
     private ScenarioRunner? scenario;
@@ -577,6 +579,21 @@ public sealed class BotMlPlugin : BasePlugin
                 ml.ModelName = ModelCvar.Value;
                 mlReloadRequested = true;
             }
+            if (ModelMixCvar.Value != ml.ModelMix && ModelMixCvar.Value != rejectedModelMix)
+            {
+                var unknown = MlController.ParseModelMix(ModelMixCvar.Value, ml.ModelName).Select(entry => entry.Name).Where(name => !MlController.KnownModels.ContainsKey(name)).ToList();
+                if (unknown.Count > 0)
+                {
+                    rejectedModelMix = ModelMixCvar.Value;
+                    Log($"botml_model_mix \"{ModelMixCvar.Value}\" ignored: unknown model {string.Join(",", unknown)}");
+                }
+                else
+                {
+                    Log($"botml_model_mix \"{ml.ModelMix}\" -> \"{ModelMixCvar.Value}\": reloading");
+                    ml.ModelMix = ModelMixCvar.Value;
+                    mlReloadRequested = true;
+                }
+            }
             if (mlReloadRequested)
             {
                 mlReloadRequested = false;
@@ -609,10 +626,10 @@ public sealed class BotMlPlugin : BasePlugin
             {
                 if (serverTick % 16 == 0) UpdateBotRegistry();
                 ml.Tick(serverTick, controllerApi);
-                if (ml.DegradeEvents != namedDegradeEvents || ml.ModelName != namedModel)
+                if (ml.DegradeEvents != namedDegradeEvents || ml.ModelName + "|" + ml.ModelMix != namedModel)
                 {
                     namedDegradeEvents = ml.DegradeEvents;
-                    namedModel = ml.ModelName;
+                    namedModel = ml.ModelName + "|" + ml.ModelMix;
                     foreach (var bot in ml.BotsBySlot.Values) ApplyName(bot);
                 }
                 if (scenario?.Running == true) scenario.Tick();
@@ -946,7 +963,7 @@ public sealed class BotMlPlugin : BasePlugin
     private void Status()
     {
         double learnedMinutes = Math.Max(1e-6, (serverTick - soundsWindowStartTick) / 64.0 / 60.0) * Math.Max(1, ml?.BotsBySlot.Values.Count(bot => bot.IsMl) ?? 1);
-        Log($"status model={ml?.ModelName} version={ml?.DisplayVersion} strict={StrictPerceptionCvar.Value} hear_cap={ml?.HearRadiusCap ?? 0} hear_min_volume={ml?.HearMinVolume ?? 0:F2} sounds_heard_per_min={((ml?.SoundsHeard ?? 0) - soundsWindowStart) / learnedMinutes:F1} api={(controllerApi != null ? controllerApi.ApiVersion.ToString() : "none")} drivers={driversBySlot.Count} " +
+        Log($"status model={ml?.ModelName} version={ml?.DisplayVersion} model_mix=\"{ml?.ModelMix}\" models={(ml == null ? "" : string.Join(",", ml.Models.Select(slot => $"{slot.Name}:{slot.Weight}:{ml.BotsBySlot.Values.Count(bot => bot.IsMl && bot.Brain == slot)}")))} strict={StrictPerceptionCvar.Value} hear_cap={ml?.HearRadiusCap ?? 0} hear_min_volume={ml?.HearMinVolume ?? 0:F2} sounds_heard_per_min={((ml?.SoundsHeard ?? 0) - soundsWindowStart) / learnedMinutes:F1} api={(controllerApi != null ? controllerApi.ApiVersion.ToString() : "none")} drivers={driversBySlot.Count} " +
             $"locked={driversBySlot.Values.Count(driver => driver.HasLock)} soak_bots={soakBotCount} selftest={selfTest?.Running} " +
             $"control_cost_total[{controlCost.DescribeTotals()}] weapon_fire={weaponFireEvents} jumps={jumpEvents} keepalive={keepAliveStrategy}");
         soundsWindowStart = ml?.SoundsHeard ?? 0;
@@ -955,6 +972,7 @@ public sealed class BotMlPlugin : BasePlugin
             Log($"status ml enabled={ml.Enabled} loaded={ml.Loaded} load_error=\"{ml.LoadError}\" signatures={(controllerApi != null ? "api_resolved" : "api_missing")} " +
                 $"hooks={ml.HooksStatus} model_sha256={ml.Model?.Sha256 ?? "none"} tiers={ml.TierTableVersion} " +
                 $"inference={(ml.AsyncInference ? "async" : "sync")} threads={ml.IntraOpThreads} tick_ms_p50={ml.StatusP50:F3} tick_ms_p99={ml.StatusP99:F3} " +
+                $"vision_ms_per_bot_tick={ml.VisionMillisecondsPerBotTick:F4} vision_traces={ml.VisionTraces} vision_reused={ml.VisionReused} " +
                 $"tick_total[{ml.TickCost.DescribeTotals()}] late_ticks={ml.LateTicks} degrade_events={ml.DegradeEvents} stall_events={ml.StallEvents} tick_exceptions={tickExceptions} faulted={mlFaulted} quota_repairs={quotaRepairs} hibernate_repairs={hibernateRepairs} welcome_lines={welcomeLinesShown} rebalance_kicks={rebalanceKicks} " +
                 $"mix=\"{MixCvar.Value}\" mix_counts=\"{MixCountsCvar.Value}\" targets={string.Join(",", tierTargets)} mix_error=\"{mixError}\" {DescribeTierCounts()}");
         Log(DescribeRules());
@@ -996,6 +1014,9 @@ public sealed class BotMlPlugin : BasePlugin
                 ["inference_threads"] = ml?.IntraOpThreads,
                 ["tick_ms_p50"] = ml != null && !double.IsNaN(ml.StatusP50) ? Math.Round(ml.StatusP50, 4) : null,
                 ["tick_ms_p99"] = ml != null && !double.IsNaN(ml.StatusP99) ? Math.Round(ml.StatusP99, 4) : null,
+                ["vision_ms_per_bot_tick"] = ml != null && !double.IsNaN(ml.VisionMillisecondsPerBotTick) ? Math.Round(ml.VisionMillisecondsPerBotTick, 4) : null,
+                ["vision_traces"] = ml?.VisionTraces ?? 0,
+                ["vision_reused"] = ml?.VisionReused ?? 0,
                 ["bots_per_tier"] = counts,
                 ["tier_targets"] = new Dictionary<string, int> { ["pro"] = tierTargets[0], ["25k"] = tierTargets[1], ["20k"] = tierTargets[2], ["avg"] = tierTargets[3] },
                 ["degrade_events"] = ml?.DegradeEvents ?? 0,
@@ -1112,7 +1133,7 @@ public sealed class BotMlPlugin : BasePlugin
         if (controller == null || !controller.IsValid || controller.UserId != bot.UserId) return;
         // Only bots the learned policy is driving carry the tag; degraded or native bots show their stock name.
         bool learned = bot.IsMl && !bot.Degraded && ml != null && ml.Driving;
-        string modelName = ml?.DisplayVersion ?? "v2";
+        string modelName = bot.Brain?.DisplayVersion ?? ml?.DisplayVersion ?? "v2";
         bool includeModel = PrefixModelCvar.Value != 0;
         string wanted = PrefixCvar.Value == 0 ? bot.BaseName
             : learned ? TierMix.FormatName(bot.BaseName, bot.TierName, modelName, false, includeModel)

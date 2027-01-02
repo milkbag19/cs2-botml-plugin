@@ -16,15 +16,20 @@ public sealed class ManagedBot
     public int TierIndex = -1; // -1 = native
     public string TierName => TierIndex >= 0 ? TierMix.TierOrder[TierIndex] : "native";
     public bool IsMl => TierIndex >= 0;
+    public ModelSlot? Brain;   // the policy this learned bot runs on (botml_model_mix), fixed for its connection
     public bool Degraded;
     public string DegradedReason = "";
     public TierRuntime? Tier;
     public FeatureExtractor? Extractor;
     public FeatureExtractorV2? ExtractorV2;
+    public FeatureExtractorV3? ExtractorV3;   // spec v3 (internal 7): wraps ExtractorV2 (= ExtractorV3.Base)
+    public readonly double[] VisionDistances = new double[FeatureExtractorV3.VisionRays];
+    public readonly (double X, double Y, double Z, double Yaw, double Pitch)[] VisionGroupView = new (double, double, double, double, double)[4];
+    public int VisionTicks;
     public readonly float[] Hidden = new float[PolicyModel.HiddenLayers * PolicyModel.HiddenSize];
-    public readonly float[] Features = new float[FeatureExtractorV2.FeatureCountV24];
-    public readonly double[] RawFeatures = new double[FeatureExtractorV2.FeatureCountV24];
-    public readonly double[] Perceived = new double[FeatureExtractorV2.FeatureCountV24];
+    public readonly float[] Features = new float[FeatureExtractorV3.FeatureCount];
+    public readonly double[] RawFeatures = new double[FeatureExtractorV3.FeatureCount];
+    public readonly double[] Perceived = new double[FeatureExtractorV3.FeatureCount];
     public readonly int[] SlotEnemyIds = new int[FeatureSpec.EnemySlots];
     public readonly double[] RayDistances = new double[FeatureSpec.RayCount];
     public int RayTicks;
@@ -63,6 +68,9 @@ public sealed class MlController : IDisposable
         ["v3"] = ("c99b60e36836860c63ec55d4c5d4678ff083e019397e53cfc5d0009078fb1ddd", 2),
         ["v4"] = ("e6d41375aa170676118b85a2ea752fa080149d0680e6c9e050b5d7589e171dce", 2),   // v3 + DART view perturbation
         ["rl12"] = ("7484f80abb87f72d137bfe8421d33ae28b2d66cd40b282337eeb0737e346d9cc", 2),   // PPO iteration auto12 from v4 (frozen copy of rl)
+        ["v10e7"] = ("a6ed63332a29b372c65959ff372adbba5f4fea94e62389e8f4b991511b179638", 7),   // generation 3 preview: 3.1.0 run v3-1 at epoch 7 (val 5.339), deployed before its evaluation
+        ["v10"] = ("49e2aaa1e885da17815b6e105b4d9399cc5adcf3ff45ec09762a8a2a617e1558", 7),   // generation 3 (3.1.0): spec v3 senses only (no map id, no world coordinates)
+        ["v10r18"] = ("121e42414f59f0b25dd993e15f0a484fbadf496b8fd595d82386f19c00556e19", 7),   // 3.1.18: v10 + PPO iterations auto14-auto18 (frozen copy of rl after auto18)
         ["v9"] = ("V9_SHA256_PLACEHOLDER", 6),   // spec v2.4 = v2.3 + threat directions (inputs only), v7 recipe
         ["v8"] = ("019364731b776a73e8c1552095fe397dbe3ec08f78b37e09293e7b131fb729eb", 5),   // v7 + exact-weapon embedding with balanced weapon sampling
         ["v7"] = ("e7c5025180cd97fe074ba4f6c6404d7cb56439cf8a7524a95c4d4bb09844ecbc", 5),   // spec v2.3 (navigation + known angles), v4 recipe
@@ -76,9 +84,10 @@ public sealed class MlController : IDisposable
     public double HearRadiusCap { get; set; }   // botml_hear_radius (0 = natural ranges)
     public double HearMinVolume { get; set; }   // botml_hear_min_volume_dm in deathmatch (0 = off)
     public long SoundsHeard;                    // sounds stored by learned bots' extractors (telemetry)
-    public string DisplayVersion { get; private set; } = "v2";   // G.M.P from data/manifest_<id>.json (model/REGISTRY.md), else the id
-    public int SpecVersion { get; private set; } = 1;
-    public int FeatureCount => SpecVersion == 6 ? FeatureExtractorV2.FeatureCountV24 : SpecVersion == 5 ? FeatureExtractorV2.FeatureCountV23 : SpecVersion == 3 ? FeatureExtractorV2.FeatureCountV21 : SpecVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
+    public string DisplayVersion => Primary?.DisplayVersion ?? ModelName;   // G.M.P from data/manifest_<id>.json (model/REGISTRY.md), else the id
+    public int SpecVersion => Primary?.SpecVersion ?? 1;
+    public int FeatureCount => FeatureCountFor(SpecVersion);
+    public static int FeatureCountFor(int specVersion) => specVersion == 7 ? FeatureExtractorV3.FeatureCount : specVersion == 6 ? FeatureExtractorV2.FeatureCountV24 : specVersion == 5 ? FeatureExtractorV2.FeatureCountV23 : specVersion == 3 ? FeatureExtractorV2.FeatureCountV21 : specVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
     private NavTables? navTables;
     private string navTablesMap = "";
     // spec v2.3: the current map's nav tables (data/nav/<map>.bin), reloaded on a map change
@@ -109,13 +118,13 @@ public sealed class MlController : IDisposable
     private readonly Random random;
 
     public FeatureSpec? Spec { get; private set; }
-    public PolicyModel? Model { get; private set; }
-    private InferenceWorker? worker;
-    private Dictionary<string, TierParameters>? tierTable;
-    private double[] yawCenters = Array.Empty<double>(), pitchCenters = Array.Empty<double>();
-    public string TierTableVersion { get; private set; } = "";
+    public readonly List<ModelSlot> Models = new();   // [0] = primary (status, rollout recording); more with botml_model_mix
+    public ModelSlot? Primary => Models.Count > 0 ? Models[0] : null;
+    public PolicyModel? Model => Primary?.Model;
+    public string ModelMix { get; set; } = "";   // botml_model_mix "v8:1,v10e7:1" = ratio over the learned bots (empty = botml_model alone)
+    public string TierTableVersion => string.Join("+", Models.Select(slot => slot.TierTableVersion));
     public string LoadError { get; private set; } = "not loaded";
-    public bool Loaded => Model != null && Spec != null && tierTable != null;
+    public bool Loaded => Spec != null && Models.Count > 0 && Models.All(slot => slot.Model != null && slot.TierTable != null);
 
     public bool Enabled { get; set; }
     public bool AsyncInference { get; private set; }
@@ -162,9 +171,6 @@ public sealed class MlController : IDisposable
     private static long PairKey(int firstId, int secondId) =>
         firstId < secondId ? ((long)firstId << 32) | (uint)secondId : ((long)secondId << 32) | (uint)firstId;
     private readonly Dictionary<int, (bool Head, bool Chest)> enemyLos = new();
-    private readonly InferenceJob syncJob = new();
-    private readonly InferenceJob[] asyncJobs = { new(), new() };
-    private int asyncJobIndex;
     private readonly List<ManagedBot> tickBots = new();
     private readonly double[] uniforms = new double[TierRuntime.TickUniforms];
     private readonly double[] yawLogits = new double[TierRuntime.YawBins], pitchLogits = new double[TierRuntime.PitchBins],
@@ -209,35 +215,13 @@ public sealed class MlController : IDisposable
             InstallNativeResolver();
             string dataDirectory = Path.Combine(moduleDirectory, "data");
             Spec = FeatureSpec.Load(Path.Combine(dataDirectory, "features_v1.json"));
-            (string Sha256, int SpecVersion) known;
-            if (ModelName == "rl")
-            {
-                // rig-only PPO iterations: the trainer writes policy_rl.onnx plus its sha256 and feature spec next to it
-                known = (File.ReadAllText(Path.Combine(dataDirectory, "policy_rl.sha256")).Trim(),
-                         int.Parse(File.ReadAllText(Path.Combine(dataDirectory, "policy_rl.spec")).Trim()));
-            }
-            else if (!KnownModels.TryGetValue(ModelName, out known)) throw new InvalidDataException($"unknown botml_model {ModelName}");
-            SpecVersion = known.SpecVersion;
-            DisplayVersion = ModelName;
-            string manifestPath = Path.Combine(dataDirectory, $"manifest_{ModelName}.json");
-            if (File.Exists(manifestPath))
-            {
-                using var manifest = System.Text.Json.JsonDocument.Parse(File.ReadAllText(manifestPath));
-                if (manifest.RootElement.TryGetProperty("version", out var versionElement)) DisplayVersion = versionElement.GetString() ?? ModelName;
-            }
-            tierTable = TierParameters.LoadTable(Path.Combine(dataDirectory, $"tiers_{ModelName}.json"), out string tierVersion);
-            TierTableVersion = tierVersion;
-            (yawCenters, pitchCenters) = AngleBins.Load(Path.Combine(dataDirectory, $"bins_{ModelName}.json"));
-            if (yawCenters.Length != TierRuntime.YawBins || pitchCenters.Length != TierRuntime.PitchBins)
-                throw new InvalidDataException($"bins yaw {yawCenters.Length} pitch {pitchCenters.Length}");
-            Model = new PolicyModel(Path.Combine(dataDirectory, $"policy_{ModelName}.onnx"), known.Sha256, intraOpThreads, FeatureCount);
-            IntraOpThreads = Model.IntraOpThreads;
             AsyncInference = asyncInference;
-            if (asyncInference) worker = new InferenceWorker(Model);
+            foreach (var (name, weight) in MixEntries()) Models.Add(LoadSlot(dataDirectory, name, weight, intraOpThreads, asyncInference));
+            IntraOpThreads = Models[0].Model!.IntraOpThreads;
             LoadError = "";
-            log.Write($"ml model loaded name={ModelName} version={DisplayVersion} feature_spec=v{SpecVersion} sha256={Model.Sha256} tiers={TierTableVersion} threads={IntraOpThreads} async={AsyncInference} {Model.DescribeGraph()}");
-            // A live model switch (botml_model) can change the feature spec: rebuild the tier runtime and extractors
-            // of every learned bot for the loaded spec (0.3.1 kept a null v2 extractor and threw in ExtractFeatures).
+            // A live model switch (botml_model / botml_model_mix) can change the feature spec: reassign every learned bot's
+            // model and rebuild its tier runtime and extractors (0.3.1 kept a null v2 extractor and threw in ExtractFeatures).
+            foreach (var bot in BotsBySlot.Values) bot.Brain = null;
             foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl)) MakeMl(bot, bot.TierIndex);
             return true;
         }
@@ -246,18 +230,79 @@ public sealed class MlController : IDisposable
             LoadError = $"{error.GetType().Name}: {error.Message}";
             DisposeModel();
             Spec = null;
-            tierTable = null;
             log.Write($"ml load failed, ML control disabled (bots stay native): {LoadError}");
             return false;
         }
     }
 
+    // botml_model_mix "v8:1,v10e7:1": model ids with integer weights; empty (or nothing valid) = botml_model alone
+    public List<(string Name, int Weight)> MixEntries() => ParseModelMix(ModelMix, ModelName);
+
+    public static List<(string Name, int Weight)> ParseModelMix(string modelMix, string fallbackModel)
+    {
+        var entries = new List<(string Name, int Weight)>();
+        foreach (string part in modelMix.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var pieces = part.Split(':', StringSplitOptions.TrimEntries);
+            int weight = pieces.Length > 1 && int.TryParse(pieces[1], out int parsed) ? parsed : 1;
+            if (weight > 0 && pieces[0].Length > 0 && !entries.Any(entry => entry.Name == pieces[0])) entries.Add((pieces[0], weight));
+        }
+        if (entries.Count == 0) entries.Add((fallbackModel, 1));
+        return entries;
+    }
+
+    private ModelSlot LoadSlot(string dataDirectory, string name, int weight, int intraOpThreads, bool asyncInference)
+    {
+        (string Sha256, int SpecVersion) known;
+        if (name == "rl")
+        {
+            // rig-only PPO iterations: the trainer writes policy_rl.onnx plus its sha256 and feature spec next to it
+            known = (File.ReadAllText(Path.Combine(dataDirectory, "policy_rl.sha256")).Trim(),
+                     int.Parse(File.ReadAllText(Path.Combine(dataDirectory, "policy_rl.spec")).Trim()));
+        }
+        else if (!KnownModels.TryGetValue(name, out known)) throw new InvalidDataException($"unknown botml_model {name}");
+        var slot = new ModelSlot { Name = name, Weight = weight, SpecVersion = known.SpecVersion, DisplayVersion = name };
+        try
+        {
+            string manifestPath = Path.Combine(dataDirectory, $"manifest_{name}.json");
+            if (File.Exists(manifestPath))
+            {
+                using var manifest = System.Text.Json.JsonDocument.Parse(File.ReadAllText(manifestPath));
+                if (manifest.RootElement.TryGetProperty("version", out var versionElement)) slot.DisplayVersion = versionElement.GetString() ?? name;
+            }
+            slot.TierTable = TierParameters.LoadTable(Path.Combine(dataDirectory, $"tiers_{name}.json"), out string tierVersion);
+            slot.TierTableVersion = tierVersion;
+            (slot.YawCenters, slot.PitchCenters) = AngleBins.Load(Path.Combine(dataDirectory, $"bins_{name}.json"));
+            if (slot.YawCenters.Length != TierRuntime.YawBins || slot.PitchCenters.Length != TierRuntime.PitchBins)
+                throw new InvalidDataException($"bins {name} yaw {slot.YawCenters.Length} pitch {slot.PitchCenters.Length}");
+            slot.Model = new PolicyModel(Path.Combine(dataDirectory, $"policy_{name}.onnx"), known.Sha256, intraOpThreads, slot.FeatureCount);
+            if (asyncInference) slot.Worker = new InferenceWorker(slot.Model);
+        }
+        catch
+        {
+            slot.Dispose();
+            throw;
+        }
+        log.Write($"ml model loaded name={name} weight={weight} version={slot.DisplayVersion} feature_spec=v{slot.SpecVersion} sha256={slot.Model.Sha256} tiers={slot.TierTableVersion} threads={slot.Model.IntraOpThreads} async={asyncInference} {slot.Model.DescribeGraph()}");
+        return slot;
+    }
+
+    // Largest remainder over the botml_model_mix weights, counting the learned bots that already have a model.
+    private ModelSlot PickModel()
+    {
+        if (Models.Count == 1) return Models[0];
+        int assignedAfter = BotsBySlot.Values.Count(bot => bot.IsMl && bot.Brain != null) + 1;
+        double totalWeight = Models.Sum(slot => slot.Weight);
+        return Models.OrderByDescending(slot => slot.Weight * assignedAfter / totalWeight - BotsBySlot.Values.Count(bot => bot.IsMl && bot.Brain == slot)).First();
+    }
+
+    // telemetry label: the tier, plus the model when several models run side by side
+    private string TrackLabel(ManagedBot bot) => Models.Count > 1 && bot.Brain != null ? $"{bot.TierName}@{bot.Brain.Name}" : bot.TierName;
+
     private void DisposeModel()
     {
-        worker?.Dispose();
-        worker = null;
-        Model?.Dispose();
-        Model = null;
+        foreach (var slot in Models) slot.Dispose();
+        Models.Clear();
     }
 
     public void Dispose() => DisposeModel();
@@ -284,16 +329,17 @@ public sealed class MlController : IDisposable
     {
         bot.TierIndex = tierIndex;
         bot.Degraded = false;
-        var parameters = tierTable![TierMix.TierOrder[tierIndex]].Clone();
+        var brain = bot.Brain ??= PickModel();
+        var parameters = brain.TierTable![TierMix.TierOrder[tierIndex]].Clone();
         // P5 experiment hook: scale the movement temperature (1.0 = the calibrated tier table).
         parameters.TemperatureMove *= MoveTemperatureScale;
-        bot.Tier = new TierRuntime(parameters, yawCenters, pitchCenters) { SpecVersion = SpecVersion };
-        if (!bot.Tier.PerceptionPortedTo(SpecVersion))
+        bot.Tier = new TierRuntime(parameters, brain.YawCenters, brain.PitchCenters) { SpecVersion = brain.SpecVersion };
+        if (!bot.Tier.PerceptionPortedTo(brain.SpecVersion))
             log.Write($"tier {parameters.Name}: reaction delay / crosshair offset are not ported to feature spec v2; slot {bot.Slot} runs without them");
         bot.Extractor = new FeatureExtractor(Spec!, FreeForAll);
-        bot.ExtractorV2 = SpecVersion >= 2 ? new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 } : null;
+        bot.ExtractorV2 = brain.SpecVersion >= 2 ? NewExtractorV2(bot, FreeForAll) : null;
         bot.PendingReset = true;
-        Telemetry.Track(bot.Slot, bot.TierName);
+        Telemetry.Track(bot.Slot, TrackLabel(bot));
     }
 
     // Fail closed: every learned bot goes back to native AI (used when the tick throws).
@@ -374,14 +420,66 @@ public sealed class MlController : IDisposable
         if (Recorder != null && !bot.Degraded)
         {
             Recorder.Write(bot.Slot, bot.LifeSerial, serverTick, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty, 0f, 0f, -1, -1, 0, 0, 0, true,
-                bot.RewardKills, bot.RewardDamageDealt, bot.RewardDamageTaken);
+                bot.RewardKills, bot.RewardDamageDealt, bot.RewardDamageTaken, 0);
             bot.RewardKills = bot.RewardDamageDealt = bot.RewardDamageTaken = 0;
         }
         ResetLife(bot);
     }
 
+    // Spec 7 bots get a FeatureExtractorV3 whose strict v2.4 base doubles as ExtractorV2 (trace requests, hearing knobs).
+    private FeatureExtractorV2 NewExtractorV2(ManagedBot bot, bool freeForAll)
+    {
+        int specVersion = bot.Brain?.SpecVersion ?? SpecVersion;
+        if (specVersion == FeatureExtractorV3.SpecVersion)
+        {
+            bot.ExtractorV3 = new FeatureExtractorV3(Spec!, freeForAll) { Nav = navTables };
+            bot.VisionTicks = 0;
+            return bot.ExtractorV3.Base;
+        }
+        bot.ExtractorV3 = null;
+        return new FeatureExtractorV2(Spec!, freeForAll, specVersion is 3 or 6, specVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || specVersion >= 5 };
+    }
+
+    // Spec v3 live depth vision: VisionV3 rays traced against world geometry (the LOS trace options ignore players).
+    // Budget: fovea (9 rays) every tick, the 12 degree ring every 2nd tick, the 30 degree ring and the edge rays every
+    // 4th tick (phase-shifted per bot slot), about 16.5 traces per bot per tick instead of 31; a group is skipped while
+    // the eye moved under VisionReuseUnits and the view turned under VisionReuseDegrees since its last trace.
+    public double VisionReuseUnits { get; set; } = 2.0;
+    public double VisionReuseDegrees { get; set; } = 0.25;
+    public long VisionTraces, VisionReused;
+    public long VisionStopwatchTicks, VisionBotTicks;   // live trace cost (rig check target < 0.15 ms per bot tick)
+    public double VisionMillisecondsPerBotTick => VisionBotTicks == 0 ? double.NaN : VisionStopwatchTicks * 1000.0 / Stopwatch.Frequency / VisionBotTicks;
+    private static readonly (int Start, int Count, int Period)[] VisionGroups = { (0, 9, 1), (9, 8, 2), (17, 8, 4), (25, 6, 4) };
+    private readonly double[] visionDirections = new double[FeatureExtractorV3.VisionRays * 3];
+
+    private void TraceVision(ManagedBot bot, PlayerSnapshot own, CCSPlayerPawn pawn)
+    {
+        var eye = own.Eye();
+        bool all = bot.VisionTicks == 0;
+        VisionV3.RayDirections(own.Yaw, own.Pitch, visionDirections);
+        for (int group = 0; group < VisionGroups.Length; group++)
+        {
+            var (start, count, period) = VisionGroups[group];
+            if (!all && ((serverTick + bot.Slot + group) % period) != 0) continue;
+            var last = bot.VisionGroupView[group];
+            double moved = Math.Sqrt((eye.X - last.X) * (eye.X - last.X) + (eye.Y - last.Y) * (eye.Y - last.Y) + (eye.Z - last.Z) * (eye.Z - last.Z));
+            double turned = Math.Max(Math.Abs(FeatureExtractor.WrapDegrees(own.Yaw - last.Yaw)), Math.Abs(own.Pitch - last.Pitch));
+            if (!all && moved < VisionReuseUnits && turned < VisionReuseDegrees) { VisionReused += count; continue; }
+            for (int ray = start; ray < start + count; ray++)
+            {
+                var end = new Vector3d(eye.X + visionDirections[ray * 3] * VisionV3.MaxDepthUnits, eye.Y + visionDirections[ray * 3 + 1] * VisionV3.MaxDepthUnits,
+                                       eye.Z + visionDirections[ray * 3 + 2] * VisionV3.MaxDepthUnits);
+                bot.VisionDistances[ray] = TraceFraction(eye, end, pawn) * VisionV3.MaxDepthUnits;
+            }
+            VisionTraces += count;
+            bot.VisionGroupView[group] = (eye.X, eye.Y, eye.Z, own.Yaw, own.Pitch);
+        }
+        bot.VisionTicks++;
+    }
+
     private void ResetLife(ManagedBot bot)
     {
+        bot.VisionTicks = 0;
         bot.LastProgressTick = serverTick;
         Array.Clear(bot.Hidden);
         bot.Tier?.Reset(random.NextDouble(), random.NextDouble());
@@ -406,12 +504,14 @@ public sealed class MlController : IDisposable
         TakeSnapshots();
 
         // Async: apply what the worker finished for the previous tick before extracting this tick's features.
-        if (AsyncInference && worker != null)
-        {
-            var finished = worker.TryCollect();
-            if (finished != null) ApplyJob(finished, api);
-            else if (worker.Busy) LateTicks++;
-        }
+        if (AsyncInference)
+            foreach (var slot in Models)
+            {
+                if (slot.Worker == null) continue;
+                var finished = slot.Worker.TryCollect();
+                if (finished != null) ApplyJob(finished, api, slot);
+                else if (slot.Worker.Busy) LateTicks++;
+            }
 
         FeatureCost.Begin();
         headLosCache.Clear();
@@ -443,23 +543,26 @@ public sealed class MlController : IDisposable
         }
         FeatureCost.End();
 
-        if (tickBots.Count > 0)
+        foreach (var slot in Models)
         {
-            if (AsyncInference && worker != null)
+            slot.TickBots.Clear();
+            foreach (var bot in tickBots) if (bot.Brain == slot) slot.TickBots.Add(bot);
+            if (slot.TickBots.Count == 0) continue;
+            if (AsyncInference && slot.Worker != null)
             {
-                if (!worker.Busy)
+                if (!slot.Worker.Busy)
                 {
-                    var job = asyncJobs[asyncJobIndex];
-                    asyncJobIndex ^= 1;
-                    FillJob(job, tickBots);
-                    worker.Submit(job);
+                    var job = slot.AsyncJobs[slot.AsyncJobIndex];
+                    slot.AsyncJobIndex ^= 1;
+                    FillJob(job, slot.TickBots, slot);
+                    slot.Worker.Submit(job);
                 }
             }
             else
             {
-                FillJob(syncJob, tickBots);
-                syncJob.Run(Model!);
-                ApplyJob(syncJob, api);
+                FillJob(slot.SyncJob, slot.TickBots, slot);
+                slot.SyncJob.Run(slot.Model!);
+                ApplyJob(slot.SyncJob, api, slot);
             }
         }
 
@@ -650,7 +753,8 @@ public sealed class MlController : IDisposable
             OwnFired = bot.FiredSinceTick,
             OwnDamageTaken = bot.DamageSinceTick,
         };
-        if (SpecVersion >= 2)
+        int botSpec = bot.Brain!.SpecVersion;
+        if (botSpec >= 2)
         {
             tickInput.HitsOnOwn = bot.HitAttackersSinceTick;
             tickInput.FiredIds = firedUserIds;
@@ -658,9 +762,9 @@ public sealed class MlController : IDisposable
             tickInput.Smokes = smokeList;
             tickInput.Fires = fireList;
         }
-        if (SpecVersion >= 2)
+        if (botSpec >= 2)
         {
-            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 };
+            bot.ExtractorV2 ??= NewExtractorV2(bot, FreeForAll);
             bot.ExtractorV2.TraceRequests(tickInput, segments, rays);
         }
         else extractor.TraceRequests(tickInput, segments, rays);
@@ -695,17 +799,25 @@ public sealed class MlController : IDisposable
         }
         bot.RayTicks++;
         var rayDistances = bot.RayDistances;
-        if (SpecVersion >= 2)
+        if (bot.Brain!.SpecVersion >= 2)
         {
-            bot.ExtractorV2 ??= new FeatureExtractorV2(Spec!, FreeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 };
+            bot.ExtractorV2 ??= NewExtractorV2(bot, FreeForAll);
             bot.ExtractorV2.HearRadiusCap = HearRadiusCap;
             bot.ExtractorV2.HearMinVolume = HearMinVolume;
             long storedBefore = bot.ExtractorV2.SoundsStored;
-            bot.ExtractorV2.Step(tickInput, enemyLos, rayDistances, bot.Features);
+            if (bot.ExtractorV3 != null)
+            {
+                long visionStart = Stopwatch.GetTimestamp();
+                TraceVision(bot, own, pawn);
+                VisionStopwatchTicks += Stopwatch.GetTimestamp() - visionStart;
+                VisionBotTicks++;
+                bot.ExtractorV3.Step(tickInput, enemyLos, rayDistances, bot.VisionDistances, bot.Features);
+            }
+            else bot.ExtractorV2.Step(tickInput, enemyLos, rayDistances, bot.Features);
             SoundsHeard += bot.ExtractorV2.SoundsStored - storedBefore;
         }
         else extractor.Step(tickInput, enemyLos, rayDistances, bot.Features, bot.SlotEnemyIds);
-        for (int index = 0; index < FeatureCount; index++) bot.RawFeatures[index] = bot.Features[index];
+        for (int index = 0; index < bot.Brain!.FeatureCount; index++) bot.RawFeatures[index] = bot.Features[index];
         bot.Tier!.Perceive(bot.RawFeatures, bot.Perceived);
         bot.ForwardEyeRay = rayDistances[0];
         ObserveVisibility(bot, own);
@@ -717,7 +829,7 @@ public sealed class MlController : IDisposable
         bool inView = false;
         double onsetError = double.NaN;
         bool nearEnemy = false, hiddenAligned = false;
-        bool specTwo = SpecVersion >= 2;
+        bool specTwo = (bot.Brain?.SpecVersion ?? SpecVersion) >= 2;
         int ownBlock = specTwo ? FeatureExtractorV2.OwnBlockSize : FeatureSpec.OwnBlockSize;
         int slotSize = specTwo ? FeatureExtractorV2.EnemyBlockSize : FeatureSpec.EnemyBlockSize;
         int bearingSinOffset = specTwo ? FeatureExtractorV2.SlotBearingSin : FeatureSpec.SlotBearingSin;
@@ -753,13 +865,13 @@ public sealed class MlController : IDisposable
         bot.OnsetCrosshairDegrees = onsetError;
         bot.NearEnemy = nearEnemy;
         bot.HiddenAligned = hiddenAligned;
-        var track = Telemetry.Track(bot.Slot, bot.TierName);
+        var track = Telemetry.Track(bot.Slot, TrackLabel(bot));
         Telemetry.OnVisibility(track, inView, onsetError, Server.CurrentTime);
         int clipSize = Spec!.MaxClip(own.ItemDefinitionIndex);
         Telemetry.OnAliveTick(track, nearEnemy, hiddenAligned, clipSize > 0 && own.ClipAmmo == 0);
     }
 
-    private void FillJob(InferenceJob job, List<ManagedBot> bots)
+    private void FillJob(InferenceJob job, List<ManagedBot> bots, ModelSlot slot)
     {
         int count = bots.Count;
         job.EnsureCapacity(count);
@@ -771,9 +883,9 @@ public sealed class MlController : IDisposable
         {
             var bot = bots[botIndex];
             job.BotKeys.Add((bot.Slot, bot.LifeSerial));
-            for (int index = 0; index < FeatureCount; index++)
-                job.Features[botIndex * FeatureCount + index] = (float)bot.Perceived[index];
-            job.MapIds[botIndex] = MapId;
+            for (int index = 0; index < slot.FeatureCount; index++)
+                job.Features[botIndex * slot.FeatureCount + index] = (float)bot.Perceived[index];
+            job.MapIds[botIndex] = slot.SpecVersion == FeatureExtractorV3.SpecVersion ? FeatureSpec.UnknownMapId : MapId;   // spec v3: no map identity
             job.Intent[botIndex] = (float)bot.Tier!.Intent;
             bot.Tier.FillPreviousAction(job.PreviousAction.AsSpan(botIndex * PolicyModel.PreviousActionSize, PolicyModel.PreviousActionSize));
             job.AnchorScale[botIndex] = (float)bot.Tier.Parameters.AimAnchorScale;
@@ -783,7 +895,7 @@ public sealed class MlController : IDisposable
         }
     }
 
-    private void ApplyJob(InferenceJob job, IBotControllerApi api)
+    private void ApplyJob(InferenceJob job, IBotControllerApi api, ModelSlot model)
     {
         if (job.Error != null)
         {
@@ -811,14 +923,14 @@ public sealed class MlController : IDisposable
             float intentIn = (float)bot.Tier!.Intent;
             var action = bot.Tier!.Act(yawLogits, pitchLogits, moveLogits, buttonLogits, intentLogits, uniforms);
             ApplyAction(bot, own, pawn, action);
-            if (Recorder != null)
+            if (Recorder != null && model == Primary)   // the recorder's feature width is the primary model's
             {
                 int buttonBits = (action.ModelFire ? 1 : 0) | (action.Jump ? 2 : 0) | (action.Crouch ? 4 : 0) | (action.Walk ? 8 : 0) | (action.Attack2 ? 16 : 0) | (action.Reload ? 32 : 0);
-                int featureOffset = botIndex * FeatureCount;
-                Recorder.Write(bot.Slot, bot.LifeSerial, serverTick, job.Features.AsSpan(featureOffset, FeatureCount),
+                int featureOffset = botIndex * model.FeatureCount;
+                Recorder.Write(bot.Slot, bot.LifeSerial, serverTick, job.Features.AsSpan(featureOffset, model.FeatureCount),
                     job.PreviousAction.AsSpan(botIndex * PolicyModel.PreviousActionSize, PolicyModel.PreviousActionSize), intentIn, job.AnchorScale[botIndex],
                     action.YawBin, action.PitchBin, action.ModelMoveClass, buttonBits, (int)action.IntentNext, false,
-                    bot.RewardKills, bot.RewardDamageDealt, bot.RewardDamageTaken);
+                    bot.RewardKills, bot.RewardDamageDealt, bot.RewardDamageTaken, job.WeaponIds[botIndex]);
                 bot.RewardKills = bot.RewardDamageDealt = bot.RewardDamageTaken = 0;
             }
         }
@@ -863,7 +975,7 @@ public sealed class MlController : IDisposable
         bot.CommandedYaw = yaw;
         bot.CommandedPitch = pitch;
         bot.ControlledTicks++;
-        var track = Telemetry.Track(bot.Slot, bot.TierName);
+        var track = Telemetry.Track(bot.Slot, TrackLabel(bot));
         float speed = (float)Math.Sqrt(own.Velocity.X * own.Velocity.X + own.Velocity.Y * own.Velocity.Y);
         Telemetry.OnControlledTick(track, action.MoveClass != 4, speed, bot.ForwardEyeRay, bot.EnemyInView, action.DeltaYaw);
         Telemetry.OnMovement(track, speed, action.MoveClass != bot.LastMoveClass);
@@ -922,7 +1034,7 @@ public sealed class MlController : IDisposable
         foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl))
         {
             bot.Extractor = new FeatureExtractor(Spec!, freeForAll);
-            bot.ExtractorV2 = SpecVersion >= 2 ? new FeatureExtractorV2(Spec!, freeForAll, SpecVersion is 3 or 6, SpecVersion is 5 or 6) { Nav = navTables, StrictPerception = StrictPerception || SpecVersion >= 5 } : null;
+            bot.ExtractorV2 = (bot.Brain?.SpecVersion ?? SpecVersion) >= 2 ? NewExtractorV2(bot, freeForAll) : null;
             bot.PendingReset = true;
         }
     }

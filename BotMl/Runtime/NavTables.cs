@@ -32,6 +32,8 @@ public sealed class NavTables
         return tables;
     }
 
+    public bool Walkable(int cellX, int cellY) => cellX >= 0 && cellX < Width && cellY >= 0 && cellY < Height && Distances[0][cellY * Width + cellX] != 65535;
+
     // Writes the 27-float spec v2.3 block (pipeline/features_v2.py nav_features) for one player state.
     public void Features(PlayerSnapshot own, Span<float> destination)
     {

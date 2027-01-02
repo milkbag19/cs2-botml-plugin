@@ -5,10 +5,10 @@ namespace BotMl;
 // Rig-only transition log for closed-loop training (PPO, learn/ppo.py). One binary file per server run under
 // <plugin>/rollouts/. Each record is one learned-bot decision: the exact model inputs, the sampled action bins and
 // the reward events since the previous decision; a terminal record (action -1) follows every death.
-//   int32 magic 0x524C424D ("MBLR"), int32 version 1, int32 featureCount, then records:
+//   int32 magic 0x524C424D ("MBLR"), int32 version 2, int32 featureCount, then records:
 //   int32 slot, int32 lifeSerial, int32 tick, float features[featureCount], float previousAction[17], float intent,
 //   float anchorScale, int16 yawBin, int16 pitchBin, byte moveClass, byte buttonBits, byte intentNext, byte terminal,
-//   float kills, float damageDealt, float damageTaken
+//   float kills, float damageDealt, float damageTaken, int16 weaponId (version 2: the model's weapon_id input, WeaponVocabulary)
 public sealed class RolloutRecorder : IDisposable
 {
     private readonly BinaryWriter writer;
@@ -22,13 +22,13 @@ public sealed class RolloutRecorder : IDisposable
         string path = Path.Combine(directory, $"rollout-{DateTime.UtcNow:yyyyMMddTHHmmss}-{modelName}.bin");
         writer = new BinaryWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20));
         writer.Write(0x524C424D);
-        writer.Write(1);
+        writer.Write(2);
         writer.Write(featureCount);
     }
 
     public void Write(int slot, int lifeSerial, int tick, ReadOnlySpan<float> features, ReadOnlySpan<float> previousAction, float intent,
                       float anchorScale, int yawBin, int pitchBin, int moveClass, int buttonBits, int intentNext, bool terminal,
-                      float kills, float damageDealt, float damageTaken)
+                      float kills, float damageDealt, float damageTaken, long weaponId)
     {
         writer.Write(slot);
         writer.Write(lifeSerial);
@@ -46,6 +46,7 @@ public sealed class RolloutRecorder : IDisposable
         writer.Write(kills);
         writer.Write(damageDealt);
         writer.Write(damageTaken);
+        writer.Write((short)weaponId);
         Records++;
     }
 

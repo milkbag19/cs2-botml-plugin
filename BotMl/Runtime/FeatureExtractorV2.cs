@@ -60,6 +60,7 @@ public sealed class FeatureExtractorV2
     private readonly List<(int Tick, double Amount)> damageEvents = new();
     private readonly Dictionary<int, int> visibleTicks = new();
     private readonly Dictionary<int, (Vector3d Eye, int Tick, bool FromRadar)> memory = new();
+    public IEnumerable<(Vector3d Eye, int Tick, bool FromRadar)> RememberedEnemies => memory.Values;   // spec v3 radar (own sightings + radar spotted only)
     private readonly Dictionary<int, (bool Airborne, int Clip, int Item)> previousState = new();
     private readonly Dictionary<(int Emitter, int Channel), (int Tick, Vector3d Origin)> sounds = new();
     private readonly List<(int Tick, bool VictimEnemy, Vector3d Origin)> killFeed = new();
