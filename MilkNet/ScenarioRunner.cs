@@ -1,17 +1,17 @@
 using System.Text.Json;
 using BotControllerApi;
-using BotMl.Runtime;
+using MilkNet.Runtime;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Utils;
 
-namespace BotMl;
+namespace MilkNet;
 
-// Demo-scenario evaluation (P5, private rig only; botml_scenario_enable 1 and sv_lan 1 required).
+// Demo-scenario evaluation (P5, private rig only; milknet_scenario_enable 1 and sv_lan 1 required).
 // A scenario (pipeline/make_scenarios.py) is a window of a held-out pro demo. Every seat but the learned one is
 // replayed on a bot through BotController (recorded origin, velocity, view, held buttons, weapon), and the one ML
 // bot (pro tier) plays the recorded pro's seat from the same start state. Per-tick learned-bot state and the
-// scenario's damage/kill/death events go to botml.log as scn_* lines for ops/scenario_report.py.
+// scenario's damage/kill/death events go to milknet.log as scn_* lines for ops/scenario_report.py.
 public sealed class ScenarioRunner
 {
     private sealed class SeatTrack
@@ -37,7 +37,7 @@ public sealed class ScenarioRunner
 
     private enum Phase { Idle, Teams, Spawn, Equip, Running }
 
-    private readonly BotMlLog log;
+    private readonly MilkNetLog log;
     private readonly Func<IBotControllerApi?> controllerApi;
     private readonly Func<MlController?> mlController;
     private readonly Func<string> prepareLiveRound;
@@ -51,7 +51,7 @@ public sealed class ScenarioRunner
     public bool Loaded => seats.Count > 0;
     public string ScenarioId => scenarioId;
 
-    public ScenarioRunner(BotMlLog log, Func<IBotControllerApi?> controllerApi, Func<MlController?> mlController, Func<string> prepareLiveRound)
+    public ScenarioRunner(MilkNetLog log, Func<IBotControllerApi?> controllerApi, Func<MlController?> mlController, Func<string> prepareLiveRound)
     {
         this.prepareLiveRound = prepareLiveRound;
         this.log = log;
@@ -101,7 +101,7 @@ public sealed class ScenarioRunner
         var ml = mlController();
         if (ml == null || controllerApi() == null) return "ml controller or BotController unavailable";
         var learned = ml.BotsBySlot.Values.Where(bot => bot.IsMl && !bot.Degraded).OrderBy(bot => bot.Slot).FirstOrDefault();
-        if (learned == null) return "no ML bot (set botml_mix_counts 1,0,0,0)";
+        if (learned == null) return "no ML bot (set milknet_mix_counts 1,0,0,0)";
         var others = ml.BotsBySlot.Values.Where(bot => bot != learned).OrderBy(bot => bot.Slot).Select(bot => bot.Slot).ToList();
         if (others.Count < seats.Count - 1) return $"need {seats.Count} bots, have {others.Count + 1}";
         seats[0].Slot = learned.Slot;

@@ -1,4 +1,4 @@
-namespace BotMl;
+namespace MilkNet;
 
 // Per-tier closed-loop telemetry for P5 tuning, logged per minute (window) and as running totals.
 // Tier keys are "pro", "25k", "20k", "avg" for ML bots, "native" for stock bots and "degraded" for ML bots

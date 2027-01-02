@@ -1,6 +1,6 @@
-using BotMl.Runtime;
+using MilkNet.Runtime;
 
-namespace BotMl;
+namespace MilkNet;
 
 // One batched policy call: inputs gathered on the game thread, outputs filled by whoever runs it.
 public sealed class InferenceJob
@@ -53,7 +53,7 @@ public sealed class InferenceWorker : IDisposable
     public InferenceWorker(PolicyModel model)
     {
         this.model = model;
-        thread = new Thread(Loop) { IsBackground = true, Name = "botml-inference" };
+        thread = new Thread(Loop) { IsBackground = true, Name = "milknet-inference" };
         thread.Start();
     }
 

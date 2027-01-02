@@ -1,4 +1,4 @@
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // FEATURE-SPEC v2 (docs/FEATURE-SPEC-v2.md): a scalar port of pipeline/features_v2.py FeatureExtractorV2.
 // Only what a human perceives: enemy slots are live only while visible on screen (LOS, frustum, no smoke), otherwise
@@ -39,11 +39,11 @@ public sealed class FeatureExtractorV2
     // spec v2.4: no hidden-player information (sounds stored only when audible at emission, no enemy kill-feed positions)
     public bool StrictPerception { get; init; }
     // hearing-radius cap in units (0 = natural ranges): sounds farther than the cap are dropped (only removes information;
-    // loudness keeps the natural range so the inputs stay in the trained distribution). botml_hear_radius[_dm].
+    // loudness keeps the natural range so the inputs stay in the trained distribution). milknet_hear_radius[_dm].
     public double HearRadiusCap { get; set; }
     public long SoundsStored { get; private set; }   // telemetry: sounds stored (heard) by this extractor
     private bool WithinCap(double distance) => HearRadiusCap <= 0 || distance < HearRadiusCap;
-    // perceived-volume threshold (0 = off; botml_hear_min_volume_dm): volume = base loudness of the sound type x (1 - distance /
+    // perceived-volume threshold (0 = off; milknet_hear_min_volume_dm): volume = base loudness of the sound type x (1 - distance /
     // natural range). Base: AWP 1.3, rifles/SMGs/heavy 1.0, pistols 0.8, suppressed M4A1-S/USP-S 0.35, footsteps 1.0 (1100 u range),
     // jump/land/reload/switch 0.6 (800 u). Wall occlusion is not modelled yet (needs a trace per sound).
     public double HearMinVolume { get; set; }
@@ -81,7 +81,7 @@ public sealed class FeatureExtractorV2
         this.spec = spec;
         FreeForAll = freeForAll;
         ThreatFeatures = threatFeatures;
-        StrictPerception = navFeatures;   // default for v2.3/v2.4; the plugin turns it on for every model (botml_strict_perception)
+        StrictPerception = navFeatures;   // default for v2.3/v2.4; the plugin turns it on for every model (milknet_strict_perception)
         helper = new TraceRequestHelper(spec, freeForAll);
     }
 

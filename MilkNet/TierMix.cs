@@ -1,19 +1,23 @@
-namespace BotMl;
+namespace MilkNet;
 
-// Target tier counts for the ML bots (PLAN §4): either percentages (botml_mix "pro:10,25k:15,20k:25,avg:50") applied to
-// the number of ML bots, or absolute counts (botml_mix_counts "1,2,3,4"), which also fix the number of ML bots.
+// Target tier counts for the ML bots (PLAN §4): either percentages (milknet_mix "pro:10,25k:15,20k:25,avg:50") applied to
+// the number of ML bots, or absolute counts (milknet_mix_counts "1,2,3,4"), which also fix the number of ML bots.
 public static class TierMix
 {
     public static readonly string[] TierOrder = { "pro", "25k", "20k", "avg" };
     public static readonly Dictionary<string, string> Prefixes = new()
     {
-        ["pro"] = "[AI] Pro ", ["25k"] = "[AI] 25k ", ["20k"] = "[AI] 20k ", ["avg"] = "[AI] Avg ",
+        ["pro"] = "[milknet] Pro ", ["25k"] = "[milknet] 25k ", ["20k"] = "[milknet] 20k ", ["avg"] = "[milknet] Avg ",
     };
     // Bots the learned policy is not driving (stock AI, or a learned bot handed back to stock AI).
-    public const string NativePrefix = "[AI] Stock ";
-    public const string FallbackPrefix = "[AI] Fallback ";   // a learned bot handed back to native AI (over budget, fault)
-    // Tags written by earlier plugin versions, still stripped so a hot reload never stacks two tags.
-    private static readonly string[] LegacyPrefixes = { "[PRO] ", "[25K] ", "[20K] ", "[AVG] " };
+    public const string NativePrefix = "[milknet] Stock ";
+    public const string FallbackPrefix = "[milknet] Fallback ";   // a learned bot handed back to native AI (over budget, fault)
+    // Tags written by earlier plugin versions (BotMl 0.5.x and older used "[AI]"), still stripped so a reload never stacks two tags.
+    private static readonly string[] LegacyPrefixes =
+    {
+        "[PRO] ", "[25K] ", "[20K] ", "[AVG] ",
+        "[AI] Pro ", "[AI] 25k ", "[AI] 20k ", "[AI] Avg ", "[AI] Stock ", "[AI] Fallback ",
+    };
 
     public static bool TryParsePercentages(string text, out double[] shares, out string error)
     {
@@ -97,8 +101,8 @@ public static class TierMix
 
     public static string StripPrefix(string name)
     {
-        // model-tagged form from 0.3.3: "[AI v4] Pro Rock", "[AI v4] Fallback Rock"
-        var modelTag = System.Text.RegularExpressions.Regex.Match(name, @"^\[AI v[0-9]+\] (Pro|25k|20k|Avg|Fallback) ");
+        // model-tagged form: "[milknet v4] Pro Rock", "[milknet 2.2.12] Fallback Rock" (BotMl 0.3.3-0.5.x: "[AI v4] Pro Rock")
+        var modelTag = System.Text.RegularExpressions.Regex.Match(name, @"^\[(milknet|AI) [^\]]+\] (Pro|25k|20k|Avg|Fallback) ");
         if (modelTag.Success) return name[modelTag.Length..];
         foreach (string prefix in Prefixes.Values.Append(NativePrefix).Append(FallbackPrefix).Concat(LegacyPrefixes))
             if (name.StartsWith(prefix, StringComparison.Ordinal)) return name[prefix.Length..];
@@ -108,12 +112,12 @@ public static class TierMix
     public static readonly Dictionary<string, string> TierLabels = new() { ["pro"] = "Pro", ["25k"] = "25k", ["20k"] = "20k", ["avg"] = "Avg" };
     public const int MaxNameBytes = 31;   // engine player-name limit is 32 bytes including the terminator
 
-    // The tag a bot shows: learned "[AI v4] Pro Rock" (or "[AI] Pro Rock" without the model), degraded
-    // "[AI v4] Fallback Rock", stock "[AI] Stock Rock". The player-style part is truncated to fit, never the tag.
+    // The tag a bot shows: learned "[milknet v4] Pro Rock" (or "[milknet] Pro Rock" without the model), degraded
+    // "[milknet v4] Fallback Rock", stock "[milknet] Stock Rock". The player-style part is truncated to fit, never the tag.
     public static string FormatName(string baseName, string? tierName, string modelName, bool degraded, bool includeModel)
     {
         string tag = tierName == null ? NativePrefix
-            : (includeModel ? $"[AI {modelName}] " : "[AI] ") + (degraded ? "Fallback " : TierLabels[tierName] + " ");
+            : (includeModel ? $"[milknet {modelName}] " : "[milknet] ") + (degraded ? "Fallback " : TierLabels[tierName] + " ");
         string name = baseName;
         while (name.Length > 0 && System.Text.Encoding.UTF8.GetByteCount(tag + name) > MaxNameBytes) name = name[..^1];
         return tag + name.TrimEnd();

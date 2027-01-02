@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Deathmatch loadout for learned bots (interim until a learned buy head): at each spawn a primary and a secondary drawn from
 // the pros' weapon time per map and side (data/dm_loadouts.json, pipeline/dm_loadouts.py), own-team buy menu only.

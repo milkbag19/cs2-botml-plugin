@@ -1,4 +1,4 @@
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // Exact weapon identity for the weapon embedding: the same list as pipeline/weapons.py WEAPON_VOCABULARY
 // (spec/weapon_vocab.json; the golden test compares them). 0 = other/unknown, 1 = any knife, 2.. = the listed item defs.

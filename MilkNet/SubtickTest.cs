@@ -1,7 +1,7 @@
 using BotControllerApi;
 using CounterStrikeSharp.API;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Sub-tick probe. The live control API (inject/movement/view) has no sub-tick entry point;
 // sub-tick moves only reach the simulation through BotController's replay path. This test:
@@ -19,7 +19,7 @@ public sealed class SubtickTest
     private readonly IBotControllerApi controllerApi;
     private readonly BotDriver driver;
     private readonly int slot;
-    private readonly BotMlLog log;
+    private readonly MilkNetLog log;
     private Stage stage = Stage.Done;
     private int ticksInStage;
     private RecordingClip? recordedClip;
@@ -29,7 +29,7 @@ public sealed class SubtickTest
 
     public bool Running => stage != Stage.Done;
 
-    public SubtickTest(IBotControllerApi controllerApi, BotDriver driver, int slot, BotMlLog log)
+    public SubtickTest(IBotControllerApi controllerApi, BotDriver driver, int slot, MilkNetLog log)
     {
         this.controllerApi = controllerApi;
         this.driver = driver;

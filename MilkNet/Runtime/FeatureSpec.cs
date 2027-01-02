@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // Constants and tables of feature spec v1 (docs/FEATURE-SPEC.md). The weapon table and the feature names are
 // loaded from spec/features_v1.json and checked against the constants compiled in here; any mismatch fails closed.

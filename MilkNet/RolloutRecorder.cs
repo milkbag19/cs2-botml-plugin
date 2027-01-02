@@ -1,6 +1,6 @@
-using BotMl.Runtime;
+using MilkNet.Runtime;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Rig-only transition log for closed-loop training (PPO, learn/ppo.py). One binary file per server run under
 // <plugin>/rollouts/. Each record is one learned-bot decision: the exact model inputs, the sampled action bins and

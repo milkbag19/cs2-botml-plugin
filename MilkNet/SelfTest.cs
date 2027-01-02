@@ -1,6 +1,6 @@
 using CounterStrikeSharp.API.Core;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Scripted control test: every alive bot is locked (native Update + Upkeep superseded) and driven
 // through a fixed sequence of phases. Each phase samples its last ticks and counts weapon_fire /
@@ -37,7 +37,7 @@ public sealed class SelfTest
     }
 
     private readonly Func<int, BotDriver> driverForSlot;
-    private readonly BotMlLog log;
+    private readonly MilkNetLog log;
     private readonly List<Phase> phases;
     private readonly Dictionary<int, BotState> botStates = new();
     private int phaseIndex = -1;
@@ -46,7 +46,7 @@ public sealed class SelfTest
     public bool Running => phaseIndex >= 0 && phaseIndex < phases.Count;
     public List<string> ResultLines { get; } = new();
 
-    public SelfTest(Func<int, BotDriver> driverForSlot, BotMlLog log)
+    public SelfTest(Func<int, BotDriver> driverForSlot, MilkNetLog log)
     {
         this.driverForSlot = driverForSlot;
         this.log = log;

@@ -1,6 +1,6 @@
 using BotControllerApi;
 
-namespace BotMl;
+namespace MilkNet;
 
 // CS2 InputBitMask_t values used by the usercmd button planes.
 public static class InputButtons

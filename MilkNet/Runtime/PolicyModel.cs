@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using Microsoft.ML.OnnxRuntime;
 
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // Batched outputs of one policy call, laid out [bots, width] (hidden [2, bots, 256]).
 public sealed class PolicyOutputs

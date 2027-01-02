@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // One tier's inference-time degradation parameters (model/tiers_v1.json, docs/TIERS.md §4).
 public sealed class TierParameters

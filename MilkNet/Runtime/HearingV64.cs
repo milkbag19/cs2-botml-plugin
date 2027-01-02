@@ -1,4 +1,4 @@
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // Hearing block H64 of spec 8 (generation 3.2.0): an exact port of pipeline/hearing_v64.py (constants:
 // spec/hearing_v64.json, goldens: spec/golden/hearing_v64_golden.json and features_v64_golden.json).

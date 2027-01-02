@@ -1,7 +1,7 @@
 using System.Text.Json;
 using CounterStrikeSharp.API.Modules.Utils;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Engine-vs-mesh LOS agreement (FEATURE-SPEC §3): traces every segment of spec/golden/trace_probes_<map>.json with the
 // plugin's trace (SolidBrushOnly, no entity ignored) and compares with the offline mesh verdict.

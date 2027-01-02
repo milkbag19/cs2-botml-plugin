@@ -1,4 +1,4 @@
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // Spec v3 slice (a): foveated depth vision, the same ray table and depth scaling as pipeline/vision_v3.py
 // (golden: spec/golden/vision_v3_golden.json). Rays hit world geometry only (SolidBrushOnly traces), no players.

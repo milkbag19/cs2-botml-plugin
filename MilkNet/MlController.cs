@@ -1,11 +1,11 @@
 using System.Diagnostics;
 using BotControllerApi;
-using BotMl.Runtime;
+using MilkNet.Runtime;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Utils;
 
-namespace BotMl;
+namespace MilkNet;
 
 // One bot the plugin knows about. ML bots carry a fixed tier for their whole connection; native bots are left alone.
 public sealed class ManagedBot
@@ -16,7 +16,7 @@ public sealed class ManagedBot
     public int TierIndex = -1; // -1 = native
     public string TierName => TierIndex >= 0 ? TierMix.TierOrder[TierIndex] : "native";
     public bool IsMl => TierIndex >= 0;
-    public ModelSlot? Brain;   // the policy this learned bot runs on (botml_model_mix), fixed for its connection
+    public ModelSlot? Brain;   // the policy this learned bot runs on (milknet_model_mix), fixed for its connection
     public bool Degraded;
     public string DegradedReason = "";
     public TierRuntime? Tier;
@@ -61,7 +61,7 @@ public sealed class ManagedBot
 public sealed class MlController : IDisposable
 {
     public const string ExpectedModelSha256 = "e1b2c1430744d922d15675e7d961b3fa7e7641dfb7290d543ca6bcac8ffd69e3";
-    // Pinned model files by name (botml_model): v2 = FEATURE-SPEC v1 inputs (the default), v3 = FEATURE-SPEC v2 (rig only).
+    // Pinned model files by name (milknet_model): v2 = FEATURE-SPEC v1 inputs (the default), v3 = FEATURE-SPEC v2 (rig only).
     public static readonly Dictionary<string, (string Sha256, int SpecVersion)> KnownModels = new()
     {
         ["v2"] = (ExpectedModelSha256, 1),
@@ -80,10 +80,10 @@ public sealed class MlController : IDisposable
     };
     public string ModelName { get; set; } = "v2";
     // no hidden-player information for any spec-2.x model (kill feed without unseen positions, sounds only when audible
-    // at emission); botml_strict_perception, applied to extractors built after a change (spawns, model loads)
+    // at emission); milknet_strict_perception, applied to extractors built after a change (spawns, model loads)
     public bool StrictPerception { get; set; } = true;
-    public double HearRadiusCap { get; set; }   // botml_hear_radius (0 = natural ranges)
-    public double HearMinVolume { get; set; }   // botml_hear_min_volume_dm in deathmatch (0 = off); spec-8 bots ignore it (decision D8)
+    public double HearRadiusCap { get; set; }   // milknet_hear_radius (0 = natural ranges)
+    public double HearMinVolume { get; set; }   // milknet_hear_min_volume_dm in deathmatch (0 = off); spec-8 bots ignore it (decision D8)
     public long SoundsHeard;                    // sounds stored by learned bots' extractors (telemetry)
     public string DisplayVersion => Primary?.DisplayVersion ?? ModelName;   // G.M.P from data/manifest_<id>.json (model/REGISTRY.md), else the id
     public int SpecVersion => Primary?.SpecVersion ?? 1;
@@ -105,7 +105,7 @@ public sealed class MlController : IDisposable
     private readonly List<(int Attacker, int Victim, Vector3d Origin, bool Headshot)> deathEvents = new();
     private readonly Dictionary<int, Vector3d> activeSmokes = new(), activeFires = new();
     private readonly List<Vector3d> smokeList = new(), fireList = new();   // refreshed once per tick from the two maps
-    public double TickCostLimitMilliseconds { get; set; } = 2.0;   // botml_tick_budget_ms
+    public double TickCostLimitMilliseconds { get; set; } = 2.0;   // milknet_tick_budget_ms
     private const int TickCostLimitRun = 64;
     private const int ReadbackSampleTicks = 128;
     private const float ReadbackToleranceDegrees = 1.0f;
@@ -113,17 +113,17 @@ public sealed class MlController : IDisposable
     // BotController calls) is handed back to native AI instead of standing still under the lock.
     private const int StallTicks = 128;
 
-    private readonly BotMlLog log;
+    private readonly MilkNetLog log;
     private readonly Func<int, BotDriver> driverForSlot;
     private readonly Action<int> releaseSlot;
     private readonly string moduleDirectory;
     private readonly Random random;
 
     public FeatureSpec? Spec { get; private set; }
-    public readonly List<ModelSlot> Models = new();   // [0] = primary (status, rollout recording); more with botml_model_mix
+    public readonly List<ModelSlot> Models = new();   // [0] = primary (status, rollout recording); more with milknet_model_mix
     public ModelSlot? Primary => Models.Count > 0 ? Models[0] : null;
     public PolicyModel? Model => Primary?.Model;
-    public string ModelMix { get; set; } = "";   // botml_model_mix "v8:1,v10e7:1" = ratio over the learned bots (empty = botml_model alone)
+    public string ModelMix { get; set; } = "";   // milknet_model_mix "v8:1,v10e7:1" = ratio over the learned bots (empty = milknet_model alone)
     public string TierTableVersion => string.Join("+", Models.Select(slot => slot.TierTableVersion));
     public string LoadError { get; private set; } = "not loaded";
     public bool Loaded => Spec != null && Models.Count > 0 && Models.All(slot => slot.Model != null && slot.TierTable != null);
@@ -149,7 +149,7 @@ public sealed class MlController : IDisposable
     public long DegradeEvents { get; private set; }
     public long InferenceErrors { get; private set; }
     public long StallEvents { get; private set; }
-    // True while the learned policy is actually driving bots; names carry the [AI] tier tag only then.
+    // True while the learned policy is actually driving bots; names carry the [milknet] tier tag only then.
     public bool Driving => Enabled && Loaded && HooksOk;
     private bool releasedWhileIdle;
     public long TracesThisWindow;
@@ -195,7 +195,7 @@ public sealed class MlController : IDisposable
     private readonly CounterStrikeSharp.API.Modules.Utils.TraceOptions traceOptions = new() { InteractsWith = Masks.SolidBrushOnly };
     private int serverTick;
 
-    public MlController(BotMlLog log, string moduleDirectory, Func<int, BotDriver> driverForSlot, Action<int> releaseSlot, int seed)
+    public MlController(MilkNetLog log, string moduleDirectory, Func<int, BotDriver> driverForSlot, Action<int> releaseSlot, int seed)
     {
         this.log = log;
         this.moduleDirectory = moduleDirectory;
@@ -235,7 +235,7 @@ public sealed class MlController : IDisposable
             foreach (var (name, weight) in MixEntries()) Models.Add(LoadSlot(dataDirectory, name, weight, intraOpThreads, asyncInference));
             IntraOpThreads = Models[0].Model!.IntraOpThreads;
             LoadError = "";
-            // A live model switch (botml_model / botml_model_mix) can change the feature spec: reassign every learned bot's
+            // A live model switch (milknet_model / milknet_model_mix) can change the feature spec: reassign every learned bot's
             // model and rebuild its tier runtime and extractors (0.3.1 kept a null v2 extractor and threw in ExtractFeatures).
             foreach (var bot in BotsBySlot.Values) bot.Brain = null;
             foreach (var bot in BotsBySlot.Values.Where(bot => bot.IsMl)) MakeMl(bot, bot.TierIndex);
@@ -251,7 +251,7 @@ public sealed class MlController : IDisposable
         }
     }
 
-    // botml_model_mix "v8:1,v10e7:1": model ids with integer weights; empty (or nothing valid) = botml_model alone
+    // milknet_model_mix "v8:1,v10e7:1": model ids with integer weights; empty (or nothing valid) = milknet_model alone
     public List<(string Name, int Weight)> MixEntries() => ParseModelMix(ModelMix, ModelName);
 
     public static List<(string Name, int Weight)> ParseModelMix(string modelMix, string fallbackModel)
@@ -276,7 +276,7 @@ public sealed class MlController : IDisposable
             known = (File.ReadAllText(Path.Combine(dataDirectory, "policy_rl.sha256")).Trim(),
                      int.Parse(File.ReadAllText(Path.Combine(dataDirectory, "policy_rl.spec")).Trim()));
         }
-        else if (!KnownModels.TryGetValue(name, out known)) throw new InvalidDataException($"unknown botml_model {name}");
+        else if (!KnownModels.TryGetValue(name, out known)) throw new InvalidDataException($"unknown milknet_model {name}");
         var slot = new ModelSlot { Name = name, Weight = weight, SpecVersion = known.SpecVersion, DisplayVersion = name };
         try
         {
@@ -303,7 +303,7 @@ public sealed class MlController : IDisposable
         return slot;
     }
 
-    // Largest remainder over the botml_model_mix weights, counting the learned bots that already have a model.
+    // Largest remainder over the milknet_model_mix weights, counting the learned bots that already have a model.
     private ModelSlot PickModel()
     {
         if (Models.Count == 1) return Models[0];

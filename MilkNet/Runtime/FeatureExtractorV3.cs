@@ -1,4 +1,4 @@
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // Spec v3 (internal spec 7, generation 3): every input is a sense, egocentric, no world coordinates or map id.
 // Same layout and arithmetic as pipeline/features_v3.py (golden: spec/golden/features_v3_golden.json):

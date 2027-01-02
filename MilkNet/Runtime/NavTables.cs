@@ -1,4 +1,4 @@
-namespace BotMl.Runtime;
+namespace MilkNet.Runtime;
 
 // Spec v2.3 navigation and known-angle tables for one map (pipeline/nav_tables.py writes data/nav/<map>.bin).
 public sealed class NavTables

@@ -1,7 +1,7 @@
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Utils;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Hand-written stand-in for the learned policy, used only to exercise every actuator for hours:
 // turn toward the nearest enemy in line of sight at a capped turn rate, fire when on target,

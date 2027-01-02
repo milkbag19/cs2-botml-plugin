@@ -1,15 +1,15 @@
 using System.Diagnostics;
 using System.Text;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Append-only plugin log, also echoed to the server console.
-public sealed class BotMlLog : IDisposable
+public sealed class MilkNetLog : IDisposable
 {
     private readonly StreamWriter writer;
     public bool EchoToConsole { get; set; } = true;   // off in tests outside a server (the console call is native)
 
-    public BotMlLog(string path)
+    public MilkNetLog(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         writer = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8)
@@ -22,7 +22,7 @@ public sealed class BotMlLog : IDisposable
     {
         string line = $"{DateTime.UtcNow:yyyy-MM-ddTHH:mm:ss.fffZ} {message}";
         writer.WriteLine(line);
-        if (EchoToConsole) CounterStrikeSharp.API.Server.PrintToConsole($"[BotMl] {message}");
+        if (EchoToConsole) CounterStrikeSharp.API.Server.PrintToConsole($"[MilkNet] {message}");
     }
 
     public void Dispose() => writer.Dispose();

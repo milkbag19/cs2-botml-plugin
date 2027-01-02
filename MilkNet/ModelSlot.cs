@@ -1,8 +1,8 @@
-using BotMl.Runtime;
+using MilkNet.Runtime;
 
-namespace BotMl;
+namespace MilkNet;
 
-// One loaded policy (botml_model, or one entry of botml_model_mix): its pinned files, tier table, angle bins and its own
+// One loaded policy (milknet_model, or one entry of milknet_model_mix): its pinned files, tier table, angle bins and its own
 // inference buffers. Each learned bot runs on one slot for its whole connection (ManagedBot.Brain).
 public sealed class ModelSlot : IDisposable
 {

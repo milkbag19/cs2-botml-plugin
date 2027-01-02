@@ -2,7 +2,7 @@ using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Utils;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Read-only helpers over pawn/controller state shared by the test runner, the soak policy and the stats.
 public static class GameState

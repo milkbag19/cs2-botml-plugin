@@ -10,46 +10,46 @@ using CounterStrikeSharp.API.Modules.Entities.Constants;
 using CounterStrikeSharp.API.Modules.Timers;
 using CounterStrikeSharp.API.Modules.Utils;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Learned-bot plugin: drives bots through XBribo/CS2-Bot-Controller's IBotControllerApi (PlayerRunCommand usercmd
 // injection). P4 adds the learned runtime (MlController: features, ONNX, tiers, mix, safety, telemetry).
-// Cvars: botml_ml 0|1, botml_mix "pro:10,25k:15,20k:25,avg:50", botml_mix_counts "1,2,3,4" (overrides the mix and
-// fixes the number of ML bots), botml_ml_quota -1|N, botml_min_pro 1, botml_prefix 1, botml_rebalance 1,
-// botml_infer_threads 1|2, botml_infer_async 0|1, botml_telemetry_seconds 60, botml_autodifficulty_fix 1,
-// botml_welcome "<chat line>", botml_welcome_interval 600.
-// Server settings: if game/csgo/cfg/botml_server.cfg exists it is exec'd 1 s after every map start (and on load), so the
+// Cvars: milknet_ml 0|1, milknet_mix "pro:10,25k:15,20k:25,avg:50", milknet_mix_counts "1,2,3,4" (overrides the mix and
+// fixes the number of ML bots), milknet_ml_quota -1|N, milknet_min_pro 1, milknet_prefix 1, milknet_rebalance 1,
+// milknet_infer_threads 1|2, milknet_infer_async 0|1, milknet_telemetry_seconds 60, milknet_autodifficulty_fix 1,
+// milknet_welcome "<chat line>", milknet_welcome_interval 600.
+// Server settings: if game/csgo/cfg/milknet_server.cfg exists it is exec'd 1 s after every map start (and on load), so the
 // plugin's settings do not depend on any other cfg file. Tier assignment waits until it has run.
 // Server console commands:
-//   botml_status                      signatures/hooks, tick ms p50/p99, bots per tier, model sha (also botml_status.json)
-//   botml_traceprobes [map]           engine-vs-mesh LOS agreement on data/trace_probes_<map>.json
-//   botml_ml_reload                   reload model, spec and tier table (threads/async from the cvars)
-//   botml_telemetry [reset]           per-tier telemetry now
-//   botml_selftest                    scripted actuator test on every alive bot (results in botml.log)
-//   botml_subtick_test <slot>         record a controlled bot, replay it with injected sub-tick jump presses
-//   botml_soak <bots> [status_s]      drive <bots> bots with the stand-in policy; per-interval status lines
-//   botml_soak_stop | botml_release   stop driving and release every lock/token
-//   botml_keepalive <strategy|off>    bots-only round keeper (firstconnected|terminate|flags)
-//   botml_roundfix <strategy>         apply one round-keeper strategy now
-//   botml_rules                       print the game-rules flags behind the bots-only freeze
-//   botml_mixcfg <cfg|off> [delay_s]  exec a cfg after every map start (interim stock-tier mix)
-//   botml_tierstats [reset]           per-bot K/D, HS%, accuracy, reaction probe
-//   botml_profiles                    BotController per-bot profile readback (skill, reaction, difficulty)
-//   botml_loadout <weapon|off>        knife + this weapon on every bot spawn (fixed-weapon measurements)
-//   botml_pin_scores <0|1>            hold bot scores at 0 so auto-difficulty never demotes them (bots-only)
-//   botml_tierdump <seconds>          log tier stats periodically
-//   botml_tierprobe <0|1>             reaction-time probe on/off
+//   milknet_status                       signatures/hooks, tick ms p50/p99, bots per tier, model sha (also milknet_status.json)
+//   milknet_traceprobes [map]            engine-vs-mesh LOS agreement on data/trace_probes_<map>.json
+//   milknet_ml_reload                    reload model, spec and tier table (threads/async from the cvars)
+//   milknet_telemetry [reset]            per-tier telemetry now
+//   milknet_selftest                     scripted actuator test on every alive bot (results in milknet.log)
+//   milknet_subtick_test <slot>          record a controlled bot, replay it with injected sub-tick jump presses
+//   milknet_soak <bots> [status_s]       drive <bots> bots with the stand-in policy; per-interval status lines
+//   milknet_soak_stop | milknet_release  stop driving and release every lock/token
+//   milknet_keepalive <strategy|off>     bots-only round keeper (firstconnected|terminate|flags)
+//   milknet_roundfix <strategy>          apply one round-keeper strategy now
+//   milknet_rules                        print the game-rules flags behind the bots-only freeze
+//   milknet_mixcfg <cfg|off> [delay_s]   exec a cfg after every map start (interim stock-tier mix)
+//   milknet_tierstats [reset]            per-bot K/D, HS%, accuracy, reaction probe
+//   milknet_profiles                     BotController per-bot profile readback (skill, reaction, difficulty)
+//   milknet_loadout <weapon|off>         knife + this weapon on every bot spawn (fixed-weapon measurements)
+//   milknet_pin_scores <0|1>             hold bot scores at 0 so auto-difficulty never demotes them (bots-only)
+//   milknet_tierdump <seconds>           log tier stats periodically
+//   milknet_tierprobe <0|1>              reaction-time probe on/off
 [MinimumApiVersion(305)]
-public sealed class BotMlPlugin : BasePlugin
+public sealed class MilkNetPlugin : BasePlugin
 {
-    public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.5.0";
-    public override string ModuleAuthor => "cs2-botml";
+    public override string ModuleName => "MilkNet";
+    public override string ModuleVersion => "0.6.0";
+    public override string ModuleAuthor => "milknet";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
 
     private IBotControllerApi? controllerApi;
-    private BotMlLog? log;
+    private MilkNetLog? log;
     private readonly Dictionary<int, BotDriver> driversBySlot = new();
     private SelfTest? selfTest;
     private SubtickTest? subtickTest;
@@ -92,44 +92,44 @@ public sealed class BotMlPlugin : BasePlugin
     private int mapStarts;
 
     // ---- P4 learned runtime ----
-    public FakeConVar<int> MlEnabledCvar = new("botml_ml", "learned-bot control on (1) or off (0)", 1);
-    public FakeConVar<int> StrictPerceptionCvar = new("botml_strict_perception", "learned bots get no hidden-player information (kill feed without unseen positions, sounds only when audible when made)", 1);
-    public FakeConVar<int> HearRadiusCvar = new("botml_hear_radius", "learned bots drop sounds farther than this (units; 0 = natural game ranges)", 0);
-    public FakeConVar<float> HearMinVolumeDmCvar = new("botml_hear_min_volume_dm", "deathmatch: learned bots drop sounds whose perceived volume (type loudness x distance falloff) is below this (0 = off; spec-8 models ignore it and hear as trained)", 0.2f);
-    public FakeConVar<int> DmLoadoutCvar = new("botml_dm_loadout", "deathmatch: learned bots get a primary + secondary drawn from the pros' weapon time per map and side at each spawn", 1);
-    public FakeConVar<int> PrefixModelCvar = new("botml_prefix_model", "show the loaded model in the tag, e.g. [AI v4] Pro (1)", 1);
-    public FakeConVar<float> TickBudgetCvar = new("botml_tick_budget_ms", "game-thread ML cost per tick that counts as over budget (64 ticks in a row degrade one bot)", 2.0f);
-    public FakeConVar<string> ModelCvar = new("botml_model", "policy files to load: v2 (feature spec v1, default) or v3 (feature spec v2, human-perception inputs; rig only)", "v2");
-    public FakeConVar<string> ModelMixCvar = new("botml_model_mix", "several models side by side, e.g. \"v8:1,v10e7:1\" = a ratio over the learned bots (empty = botml_model alone)", "");
+    public FakeConVar<int> MlEnabledCvar = new("milknet_ml", "learned-bot control on (1) or off (0)", 1);
+    public FakeConVar<int> StrictPerceptionCvar = new("milknet_strict_perception", "learned bots get no hidden-player information (kill feed without unseen positions, sounds only when audible when made)", 1);
+    public FakeConVar<int> HearRadiusCvar = new("milknet_hear_radius", "learned bots drop sounds farther than this (units; 0 = natural game ranges)", 0);
+    public FakeConVar<float> HearMinVolumeDmCvar = new("milknet_hear_min_volume_dm", "deathmatch: learned bots drop sounds whose perceived volume (type loudness x distance falloff) is below this (0 = off; spec-8 models ignore it and hear as trained)", 0.2f);
+    public FakeConVar<int> DmLoadoutCvar = new("milknet_dm_loadout", "deathmatch: learned bots get a primary + secondary drawn from the pros' weapon time per map and side at each spawn", 1);
+    public FakeConVar<int> PrefixModelCvar = new("milknet_prefix_model", "show the loaded model in the tag, e.g. [milknet v4] Pro (1)", 1);
+    public FakeConVar<float> TickBudgetCvar = new("milknet_tick_budget_ms", "game-thread ML cost per tick that counts as over budget (64 ticks in a row degrade one bot)", 2.0f);
+    public FakeConVar<string> ModelCvar = new("milknet_model", "policy files to load: v2 (feature spec v1, default) or v3 (feature spec v2, human-perception inputs; rig only)", "v2");
+    public FakeConVar<string> ModelMixCvar = new("milknet_model_mix", "several models side by side, e.g. \"v8:1,v10e7:1\" = a ratio over the learned bots (empty = milknet_model alone)", "");
     private string rejectedModelMix = "";
-    public FakeConVar<int> RolloutRecordCvar = new("botml_rollout_record", "private rig only: log learned-bot transitions to rollouts/ for PPO (needs sv_lan 1)", 0);
-    public FakeConVar<int> ScenarioEnableCvar = new("botml_scenario_enable", "private rig only: allow the demo-scenario evaluation commands (needs sv_lan 1)", 0);
+    public FakeConVar<int> RolloutRecordCvar = new("milknet_rollout_record", "private rig only: log learned-bot transitions to rollouts/ for PPO (needs sv_lan 1)", 0);
+    public FakeConVar<int> ScenarioEnableCvar = new("milknet_scenario_enable", "private rig only: allow the demo-scenario evaluation commands (needs sv_lan 1)", 0);
     private ScenarioRunner? scenario;
     private long namedDegradeEvents;
     private string namedModel = "";
-    public FakeConVar<string> MixCvar = new("botml_mix", "tier shares of the ML bots, e.g. pro:10,25k:15,20k:25,avg:50", "pro:10,25k:15,20k:25,avg:50");
-    public FakeConVar<string> MixCountsCvar = new("botml_mix_counts", "absolute ML bot counts pro,25k,20k,avg (empty = use botml_mix)", "");
-    public FakeConVar<int> MlQuotaCvar = new("botml_ml_quota", "ML bots when botml_mix is used (-1 = every bot)", -1);
-    public FakeConVar<int> MinProCvar = new("botml_min_pro", "at least this many pro bots once there are 6+ ML bots", 1);
-    public FakeConVar<int> PrefixCvar = new("botml_prefix", "tier name tag [AI] Pro/[AI] 25k/[AI] 20k/[AI] Avg (1) or none (0)", 1);
-    public FakeConVar<int> RebalanceCvar = new("botml_rebalance", "kick a surplus-tier bot to restore the mix (1)", 1);
-    public FakeConVar<int> InferThreadsCvar = new("botml_infer_threads", "ONNX intra-op threads", 1);
-    public FakeConVar<int> InferAsyncCvar = new("botml_infer_async", "run inference on a worker thread with a one-tick action delay (1, default since 0.3.2)", 1);
-    public FakeConVar<int> TelemetrySecondsCvar = new("botml_telemetry_seconds", "per-tier telemetry log interval (0 = off)", 60);
-    public FakeConVar<int> RayStrideCvar = new("botml_ray_stride", "trace eye/knee rays on alternate ticks (2) or every tick (1)", 2);
-    public FakeConVar<int> ShareHeadLosCvar = new("botml_los_share", "trace each eye-to-eye pair once per tick (1)", 1);
-    public FakeConVar<int> DegradeCvar = new("botml_degrade", "hand a bot back to native AI after 64 ticks over 2 ms (1; 0 only for measurements)", 1);
-    public FakeConVar<float> MoveTemperatureScaleCvar = new("botml_move_temp_scale", "P5 experiment: multiply every tier's movement temperature (1 = calibrated table; applies to bots assigned afterwards)", 1.0f);
-    public FakeConVar<int> AutoDifficultyFixCvar = new("botml_autodifficulty_fix", "hold bot_autodifficulty_threshold_high/low at 20/-20 after the gamemode cfg", 1);
-    public const string SourceUrl = "https://github.com/milkbag19/cs2-botml-plugin";
-    public FakeConVar<string> WelcomeCvar = new("botml_welcome", "chat line shown to each player 10 s after joining and every botml_welcome_interval seconds (empty = off)",
-        $"Bots tagged [AI] are experimental learned bots. Plugin source (AGPL-3.0): {SourceUrl}");
-    public FakeConVar<int> WelcomeIntervalCvar = new("botml_welcome_interval", "repeat the welcome line to everyone every N seconds while humans are on (0 = only on join)", 600);
-    public FakeConVar<int> NativePrefixCvar = new("botml_prefix_native", "tag bots the policy is not driving as [AI] Stock (1) or leave their stock name (0)", 0);
-    public FakeConVar<int> HoldBotQuotaCvar = new("botml_hold_bot_quota", "re-assert this bot_quota every 10 s if anything changed it (0 = off)", 0);
-    public FakeConVar<int> NoHibernateCvar = new("botml_no_hibernate", "keep sv_hibernate_when_empty at 0 (re-checked every 10 s)", 0);
+    public FakeConVar<string> MixCvar = new("milknet_mix", "tier shares of the ML bots, e.g. pro:10,25k:15,20k:25,avg:50", "pro:10,25k:15,20k:25,avg:50");
+    public FakeConVar<string> MixCountsCvar = new("milknet_mix_counts", "absolute ML bot counts pro,25k,20k,avg (empty = use milknet_mix)", "");
+    public FakeConVar<int> MlQuotaCvar = new("milknet_ml_quota", "ML bots when milknet_mix is used (-1 = every bot)", -1);
+    public FakeConVar<int> MinProCvar = new("milknet_min_pro", "at least this many pro bots once there are 6+ ML bots", 1);
+    public FakeConVar<int> PrefixCvar = new("milknet_prefix", "tier name tag [milknet] Pro/[milknet] 25k/[milknet] 20k/[milknet] Avg (1) or none (0)", 1);
+    public FakeConVar<int> RebalanceCvar = new("milknet_rebalance", "kick a surplus-tier bot to restore the mix (1)", 1);
+    public FakeConVar<int> InferThreadsCvar = new("milknet_infer_threads", "ONNX intra-op threads", 1);
+    public FakeConVar<int> InferAsyncCvar = new("milknet_infer_async", "run inference on a worker thread with a one-tick action delay (1, default since 0.3.2)", 1);
+    public FakeConVar<int> TelemetrySecondsCvar = new("milknet_telemetry_seconds", "per-tier telemetry log interval (0 = off)", 60);
+    public FakeConVar<int> RayStrideCvar = new("milknet_ray_stride", "trace eye/knee rays on alternate ticks (2) or every tick (1)", 2);
+    public FakeConVar<int> ShareHeadLosCvar = new("milknet_los_share", "trace each eye-to-eye pair once per tick (1)", 1);
+    public FakeConVar<int> DegradeCvar = new("milknet_degrade", "hand a bot back to native AI after 64 ticks over 2 ms (1; 0 only for measurements)", 1);
+    public FakeConVar<float> MoveTemperatureScaleCvar = new("milknet_move_temp_scale", "P5 experiment: multiply every tier's movement temperature (1 = calibrated table; applies to bots assigned afterwards)", 1.0f);
+    public FakeConVar<int> AutoDifficultyFixCvar = new("milknet_autodifficulty_fix", "hold bot_autodifficulty_threshold_high/low at 20/-20 after the gamemode cfg", 1);
+    public const string SourceUrl = "https://github.com/milkbag19/milknet-plugin";
+    public FakeConVar<string> WelcomeCvar = new("milknet_welcome", "chat line shown to each player 10 s after joining and every milknet_welcome_interval seconds (empty = off)",
+        $"Bots tagged [milknet] are experimental learned bots. Plugin source (AGPL-3.0): {SourceUrl}");
+    public FakeConVar<int> WelcomeIntervalCvar = new("milknet_welcome_interval", "repeat the welcome line to everyone every N seconds while humans are on (0 = only on join)", 600);
+    public FakeConVar<int> NativePrefixCvar = new("milknet_prefix_native", "tag bots the policy is not driving as [milknet] Stock (1) or leave their stock name (0)", 0);
+    public FakeConVar<int> HoldBotQuotaCvar = new("milknet_hold_bot_quota", "re-assert this bot_quota every 10 s if anything changed it (0 = off)", 0);
+    public FakeConVar<int> NoHibernateCvar = new("milknet_no_hibernate", "keep sv_hibernate_when_empty at 0 (re-checked every 10 s)", 0);
     private long quotaRepairs, hibernateRepairs;
-    private const string ServerConfigName = "botml_server.cfg";
+    private const string ServerConfigName = "milknet_server.cfg";
     private int assignmentHoldUntilTick;
     private long tickExceptions;
     private bool mlFaulted;
@@ -146,7 +146,7 @@ public sealed class BotMlPlugin : BasePlugin
 
     public override void Load(bool hotReload)
     {
-        log = new BotMlLog(Path.Combine(ModuleDirectory, "botml.log"));
+        log = new MilkNetLog(Path.Combine(ModuleDirectory, "milknet.log"));
         log.Write($"load version={ModuleVersion} hot_reload={hotReload}");
         ml = new MlController(log, ModuleDirectory, DriverFor, ReleaseSlot, Environment.TickCount);
         try { dmLoadout = DmLoadout.Load(Path.Combine(ModuleDirectory, "data", "dm_loadouts.json")); }
@@ -258,7 +258,7 @@ public sealed class BotMlPlugin : BasePlugin
                 var victimOrigin = victim.PlayerPawn.Value?.AbsOrigin;
                 int attackerUserId = attacker != null && attacker.IsValid && attacker.UserId is int attackerId ? attackerId : -1;
                 if (victimOrigin != null)
-                    ml.OnDeathEvent(attackerUserId, victimUserId, new BotMl.Runtime.Vector3d(victimOrigin.X, victimOrigin.Y, victimOrigin.Z), gameEvent.Headshot);
+                    ml.OnDeathEvent(attackerUserId, victimUserId, new MilkNet.Runtime.Vector3d(victimOrigin.X, victimOrigin.Y, victimOrigin.Z), gameEvent.Headshot);
             }
             if (scenario?.Running == true && victim != null && victim.IsValid)
                 scenario.OnDeath(attacker != null && attacker.IsValid ? attacker.Slot : -1, victim.Slot, gameEvent.Headshot);
@@ -277,13 +277,13 @@ public sealed class BotMlPlugin : BasePlugin
             return HookResult.Continue;
         });
 
-        RegisterEventHandler<EventSmokegrenadeDetonate>((gameEvent, _) => { ml?.OnSmoke(gameEvent.Entityid, new BotMl.Runtime.Vector3d(gameEvent.X, gameEvent.Y, gameEvent.Z), true); return HookResult.Continue; });
+        RegisterEventHandler<EventSmokegrenadeDetonate>((gameEvent, _) => { ml?.OnSmoke(gameEvent.Entityid, new MilkNet.Runtime.Vector3d(gameEvent.X, gameEvent.Y, gameEvent.Z), true); return HookResult.Continue; });
         RegisterEventHandler<EventSmokegrenadeExpired>((gameEvent, _) => { ml?.OnSmoke(gameEvent.Entityid, default, false); return HookResult.Continue; });
-        RegisterEventHandler<EventInfernoStartburn>((gameEvent, _) => { ml?.OnFireVolume(gameEvent.Entityid, new BotMl.Runtime.Vector3d(gameEvent.X, gameEvent.Y, gameEvent.Z), true); return HookResult.Continue; });
+        RegisterEventHandler<EventInfernoStartburn>((gameEvent, _) => { ml?.OnFireVolume(gameEvent.Entityid, new MilkNet.Runtime.Vector3d(gameEvent.X, gameEvent.Y, gameEvent.Z), true); return HookResult.Continue; });
         RegisterEventHandler<EventInfernoExpire>((gameEvent, _) => { ml?.OnFireVolume(gameEvent.Entityid, default, false); return HookResult.Continue; });
 
-        AddServerCommand("botml_status", "BotMl status", (caller, info) => Status());
-        AddServerCommand("botml_scenario_load", "private rig: load a demo scenario JSON (path, or a name under scenarios/)", (caller, info) =>
+        AddServerCommand("milknet_status", "MilkNet status", (caller, info) => Status());
+        AddServerCommand("milknet_scenario_load", "private rig: load a demo scenario JSON (path, or a name under scenarios/)", (caller, info) =>
         {
             if (!ScenarioAllowed(out string reason)) { Log($"scn_refused {reason}"); return; }
             string argument = info.ArgCount > 1 ? info.GetArg(1) : "";
@@ -291,73 +291,73 @@ public sealed class BotMlPlugin : BasePlugin
             try { Log($"scn_load {scenario!.Load(path)}"); }
             catch (Exception error) { Log($"scn_load_failed {path}: {error.GetType().Name}: {error.Message}"); }
         });
-        AddServerCommand("botml_scenario_start", "private rig: start the loaded demo scenario", (caller, info) =>
+        AddServerCommand("milknet_scenario_start", "private rig: start the loaded demo scenario", (caller, info) =>
         {
             if (!ScenarioAllowed(out string reason)) { Log($"scn_refused {reason}"); return; }
             Log($"scn_start_request {scenario!.Start()}");
         });
-        AddServerCommand("botml_scenario_stop", "private rig: stop the running demo scenario", (caller, info) => scenario?.Finish("stopped"));
-        AddServerCommand("botml_bots", "one line per bot: driver, alive, speed, position", (caller, info) => DescribeBots());
-        AddServerCommand("botml_traceprobes", "engine-vs-mesh LOS probes for the current map", (caller, info) =>
+        AddServerCommand("milknet_scenario_stop", "private rig: stop the running demo scenario", (caller, info) => scenario?.Finish("stopped"));
+        AddServerCommand("milknet_bots", "one line per bot: driver, alive, speed, position", (caller, info) => DescribeBots());
+        AddServerCommand("milknet_traceprobes", "engine-vs-mesh LOS probes for the current map", (caller, info) =>
         {
             string probeMap = info.ArgCount > 1 ? info.GetArg(1) : currentMap;
             string maskName = info.ArgCount > 2 ? info.GetArg(2) : "solidbrush";
             foreach (var line in TraceProbes.Run(Path.Combine(ModuleDirectory, "data", $"trace_probes_{probeMap}.json"), currentMap, maskName)) Log(line);
         });
-        AddServerCommand("botml_ml_reload", "reload model/spec/tiers", (caller, info) => mlReloadRequested = true);
-        AddServerCommand("botml_debug_bot", "log per-tick features and actions of one ML bot: <slot> [ticks]", (caller, info) =>
+        AddServerCommand("milknet_ml_reload", "reload model/spec/tiers", (caller, info) => mlReloadRequested = true);
+        AddServerCommand("milknet_debug_bot", "log per-tick features and actions of one ML bot: <slot> [ticks]", (caller, info) =>
         {
             var bot = ml?.Find(info.ArgCount > 1 ? int.Parse(info.GetArg(1)) : -1);
             if (bot != null) bot.DebugTicksLeft = info.ArgCount > 2 ? int.Parse(info.GetArg(2)) : 64;
         });
-        AddServerCommand("botml_costs", "ML cost breakdown since the last report", (caller, info) => { if (ml != null) Log($"ml_cost {ml.DescribeCosts()}"); });
-        AddServerCommand("botml_telemetry", "per-tier telemetry now", (caller, info) =>
+        AddServerCommand("milknet_costs", "ML cost breakdown since the last report", (caller, info) => { if (ml != null) Log($"ml_cost {ml.DescribeCosts()}"); });
+        AddServerCommand("milknet_telemetry", "per-tier telemetry now", (caller, info) =>
         {
             if (ml == null) return;
             if (info.ArgCount > 1 && info.GetArg(1) == "reset") { ml.Telemetry.Reset(); Log("telemetry reset"); return; }
             foreach (var line in ml.Telemetry.RollWindow()) Log(line);
         });
-        AddServerCommand("botml_selftest", "scripted actuator test", (caller, info) => StartSelfTest());
-        AddServerCommand("botml_subtick_test", "sub-tick replay test on one slot", (caller, info) => StartSubtickTest(info));
-        AddServerCommand("botml_soak", "drive N bots with the stand-in policy", (caller, info) => StartSoak(info));
-        AddServerCommand("botml_soak_stop", "stop the soak", (caller, info) => StopSoak("command"));
-        AddServerCommand("botml_release", "release every bot", (caller, info) => ReleaseEverything("command"));
-        AddServerCommand("botml_keepalive", "bots-only round keeper strategy", (caller, info) =>
+        AddServerCommand("milknet_selftest", "scripted actuator test", (caller, info) => StartSelfTest());
+        AddServerCommand("milknet_subtick_test", "sub-tick replay test on one slot", (caller, info) => StartSubtickTest(info));
+        AddServerCommand("milknet_soak", "drive N bots with the stand-in policy", (caller, info) => StartSoak(info));
+        AddServerCommand("milknet_soak_stop", "stop the soak", (caller, info) => StopSoak("command"));
+        AddServerCommand("milknet_release", "release every bot", (caller, info) => ReleaseEverything("command"));
+        AddServerCommand("milknet_keepalive", "bots-only round keeper strategy", (caller, info) =>
         {
             if (info.ArgCount > 1) keepAliveStrategy = info.GetArg(1);
             Log($"keepalive strategy={keepAliveStrategy}");
         });
-        AddServerCommand("botml_roundfix", "apply a round-keeper strategy now", (caller, info) =>
+        AddServerCommand("milknet_roundfix", "apply a round-keeper strategy now", (caller, info) =>
             ApplyRoundFix(info.ArgCount > 1 ? info.GetArg(1) : "firstconnected", "manual"));
-        AddServerCommand("botml_rules", "print game-rules flags", (caller, info) => Log(DescribeRules()));
-        AddServerCommand("botml_mixcfg", "exec cfg after each map start", (caller, info) =>
+        AddServerCommand("milknet_rules", "print game-rules flags", (caller, info) => Log(DescribeRules()));
+        AddServerCommand("milknet_mixcfg", "exec cfg after each map start", (caller, info) =>
         {
             if (info.ArgCount > 1) mixConfigName = info.GetArg(1) == "off" ? null : info.GetArg(1);
             if (info.ArgCount > 2) mixConfigDelaySeconds = float.Parse(info.GetArg(2));
             Log($"mixcfg={mixConfigName ?? "off"} delay_s={mixConfigDelaySeconds}");
         });
-        AddServerCommand("botml_tierstats", "per-bot combat stats", (caller, info) =>
+        AddServerCommand("milknet_tierstats", "per-bot combat stats", (caller, info) =>
         {
             if (info.ArgCount > 1 && info.GetArg(1) == "reset") { tierStats.Reset(); Log("tierstats reset"); return; }
             foreach (var line in tierStats.Describe()) Log(line);
         });
-        AddServerCommand("botml_pin_scores", "keep bot scores at 0 so auto-difficulty never demotes them (0|1)", (caller, info) =>
+        AddServerCommand("milknet_pin_scores", "keep bot scores at 0 so auto-difficulty never demotes them (0|1)", (caller, info) =>
         {
             if (info.ArgCount > 1) pinBotScores = info.GetArg(1) is "1" or "on";
             Log($"pin_scores={pinBotScores}");
         });
-        AddServerCommand("botml_tierdump", "log tier stats every N seconds (0 = off)", (caller, info) =>
+        AddServerCommand("milknet_tierdump", "log tier stats every N seconds (0 = off)", (caller, info) =>
         {
             if (info.ArgCount > 1) tierDumpSeconds = Math.Max(0, int.Parse(info.GetArg(1)));
             Log($"tierdump every_s={tierDumpSeconds}");
         });
-        AddServerCommand("botml_tierprobe", "reaction probe on/off", (caller, info) =>
+        AddServerCommand("milknet_tierprobe", "reaction probe on/off", (caller, info) =>
         {
             if (info.ArgCount > 1) tierProbeEnabled = info.GetArg(1) is "1" or "on";
             Log($"tierprobe={tierProbeEnabled}");
         });
-        AddServerCommand("botml_profiles", "BotController profile readback", (caller, info) => DescribeProfiles());
-        AddServerCommand("botml_loadout", "force a weapon on every bot spawn (e.g. ak47) or off", (caller, info) =>
+        AddServerCommand("milknet_profiles", "BotController profile readback", (caller, info) => DescribeProfiles());
+        AddServerCommand("milknet_loadout", "force a weapon on every bot spawn (e.g. ak47) or off", (caller, info) =>
         {
             if (info.ArgCount > 1) forcedLoadout = info.GetArg(1) == "off" ? null : info.GetArg(1);
             Log($"loadout={forcedLoadout ?? "off"}");
@@ -366,7 +366,7 @@ public sealed class BotMlPlugin : BasePlugin
         });
     }
 
-    // Clients can run plugin commands from their console; every BotMl command is server console (or RCON) only.
+    // Clients can run plugin commands from their console; every MilkNet command is server console (or RCON) only.
     private void AddServerCommand(string name, string description, CommandInfo.CommandCallback handler) =>
         AddCommand(name, description, (caller, info) =>
         {
@@ -396,7 +396,7 @@ public sealed class BotMlPlugin : BasePlugin
         }
         Log($"BotController API resolved api_version={controllerApi.ApiVersion}");
         // Tier labels come from bot name -> botprofile.db template (ops/tier_report.py). That label is only valid
-        // while auto-difficulty is held off (botml_pin_scores 1); WatchProfileDrift logs any profile swap.
+        // while auto-difficulty is held off (milknet_pin_scores 1); WatchProfileDrift logs any profile swap.
         return true;
     }
 
@@ -431,7 +431,7 @@ public sealed class BotMlPlugin : BasePlugin
     private bool ScenarioAllowed(out string reason)
     {
         reason = "";
-        if (ScenarioEnableCvar.Value == 0) { reason = "botml_scenario_enable is 0"; return false; }
+        if (ScenarioEnableCvar.Value == 0) { reason = "milknet_scenario_enable is 0"; return false; }
         if (ConVar<bool>.Find("sv_lan")?.Value != true) { reason = "sv_lan is not 1"; return false; }
         if (GameState.HumanCount() > 0) { reason = "humans connected"; return false; }
         if (scenario == null && log != null) scenario = new ScenarioRunner(log, () => controllerApi, () => ml, PrepareLiveRound);
@@ -463,7 +463,7 @@ public sealed class BotMlPlugin : BasePlugin
         AddTimer(1.0f, ExecServerConfig, TimerFlags.STOP_ON_MAPCHANGE);
         if (ml != null)
         {
-            ml.MapId = BotMl.Runtime.FeatureSpec.MapIdFor(mapName);
+            ml.MapId = MilkNet.Runtime.FeatureSpec.MapIdFor(mapName);
             ml.SetMapName(mapName);
             ml.BotsBySlot.Clear();
             ml.ResetReadback();
@@ -530,7 +530,7 @@ public sealed class BotMlPlugin : BasePlugin
         Log($"server config exec {ServerConfigName} on map={currentMap}");
     }
 
-    private string WelcomeLine() => $" {ChatColors.Green}[AI bots]{ChatColors.Default} {WelcomeCvar.Value.Trim()}";
+    private string WelcomeLine() => $" {ChatColors.Green}[milknet]{ChatColors.Default} {WelcomeCvar.Value.Trim()}";
 
     private void BroadcastWelcome()
     {
@@ -579,7 +579,7 @@ public sealed class BotMlPlugin : BasePlugin
             if (ModelCvar.Value != ml.ModelName && (MlController.KnownModels.ContainsKey(ModelCvar.Value)
                 || (ModelCvar.Value == "rl" && ConVar<bool>.Find("sv_lan")?.Value == true && File.Exists(Path.Combine(ModuleDirectory, "data", "policy_rl.onnx")))))
             {
-                Log($"botml_model {ml.ModelName} -> {ModelCvar.Value}: reloading");
+                Log($"milknet_model {ml.ModelName} -> {ModelCvar.Value}: reloading");
                 ml.ModelName = ModelCvar.Value;
                 mlReloadRequested = true;
             }
@@ -589,11 +589,11 @@ public sealed class BotMlPlugin : BasePlugin
                 if (unknown.Count > 0)
                 {
                     rejectedModelMix = ModelMixCvar.Value;
-                    Log($"botml_model_mix \"{ModelMixCvar.Value}\" ignored: unknown model {string.Join(",", unknown)}");
+                    Log($"milknet_model_mix \"{ModelMixCvar.Value}\" ignored: unknown model {string.Join(",", unknown)}");
                 }
                 else
                 {
-                    Log($"botml_model_mix \"{ml.ModelMix}\" -> \"{ModelMixCvar.Value}\": reloading");
+                    Log($"milknet_model_mix \"{ml.ModelMix}\" -> \"{ModelMixCvar.Value}\": reloading");
                     ml.ModelMix = ModelMixCvar.Value;
                     mlReloadRequested = true;
                 }
@@ -649,7 +649,7 @@ public sealed class BotMlPlugin : BasePlugin
                     mlFaulted = true;
                     ml.Enabled = false;
                     ReleaseEverything("ml_faulted");
-                    Log("ml faulted after 3 tick exceptions: ML control off until botml_ml_reload, every bot is native");
+                    Log("ml faulted after 3 tick exceptions: ML control off until milknet_ml_reload, every bot is native");
                 }
             }
             if (TelemetrySecondsCvar.Value > 0 && serverTick % (64 * TelemetrySecondsCvar.Value) == 0)
@@ -1041,7 +1041,7 @@ public sealed class BotMlPlugin : BasePlugin
                 ["late_ticks"] = ml?.LateTicks ?? 0,
                 ["rebalance_kicks"] = rebalanceKicks,
             };
-            string path = Path.Combine(ModuleDirectory, "botml_status.json");
+            string path = Path.Combine(ModuleDirectory, "milknet_status.json");
             string temporaryPath = path + ".tmp";
             File.WriteAllText(temporaryPath, System.Text.Json.JsonSerializer.Serialize(status));
             File.Move(temporaryPath, path, overwrite: true);
@@ -1084,7 +1084,7 @@ public sealed class BotMlPlugin : BasePlugin
         if (MixCountsCvar.Value.Trim().Length > 0)
         {
             if (TierMix.TryParseCounts(MixCountsCvar.Value, out var counts)) { tierTargets = counts; mixError = ""; }
-            else mixError = $"bad botml_mix_counts '{MixCountsCvar.Value}'";
+            else mixError = $"bad milknet_mix_counts '{MixCountsCvar.Value}'";
             mlTarget = Math.Min(tierTargets.Sum(), botCount);
         }
         else

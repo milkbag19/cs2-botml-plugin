@@ -1,7 +1,7 @@
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 
-namespace BotMl;
+namespace MilkNet;
 
 // Per-bot combat statistics for comparing stock difficulty tiers:
 // kills, deaths, headshot %, shots, hits, damage, and a reaction-time probe
