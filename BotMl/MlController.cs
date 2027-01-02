@@ -22,14 +22,14 @@ public sealed class ManagedBot
     public TierRuntime? Tier;
     public FeatureExtractor? Extractor;
     public FeatureExtractorV2? ExtractorV2;
-    public FeatureExtractorV3? ExtractorV3;   // spec v3 (internal 7): wraps ExtractorV2 (= ExtractorV3.Base)
+    public FeatureExtractorV3? ExtractorV3;   // spec v3 (internal 7) and spec 8 (+ H64 hearing): wraps ExtractorV2 (= ExtractorV3.Base)
     public readonly double[] VisionDistances = new double[FeatureExtractorV3.VisionRays];
     public readonly (double X, double Y, double Z, double Yaw, double Pitch)[] VisionGroupView = new (double, double, double, double, double)[4];
     public int VisionTicks;
     public readonly float[] Hidden = new float[PolicyModel.HiddenLayers * PolicyModel.HiddenSize];
-    public readonly float[] Features = new float[FeatureExtractorV3.FeatureCount];
-    public readonly double[] RawFeatures = new double[FeatureExtractorV3.FeatureCount];
-    public readonly double[] Perceived = new double[FeatureExtractorV3.FeatureCount];
+    public readonly float[] Features = new float[FeatureExtractorV3.MaxFeatureCount];
+    public readonly double[] RawFeatures = new double[FeatureExtractorV3.MaxFeatureCount];
+    public readonly double[] Perceived = new double[FeatureExtractorV3.MaxFeatureCount];
     public readonly int[] SlotEnemyIds = new int[FeatureSpec.EnemySlots];
     public readonly double[] RayDistances = new double[FeatureSpec.RayCount];
     public int RayTicks;
@@ -71,6 +71,7 @@ public sealed class MlController : IDisposable
         ["v10e7"] = ("a6ed63332a29b372c65959ff372adbba5f4fea94e62389e8f4b991511b179638", 7),   // generation 3 preview: 3.1.0 run v3-1 at epoch 7 (val 5.339), deployed before its evaluation
         ["v10"] = ("49e2aaa1e885da17815b6e105b4d9399cc5adcf3ff45ec09762a8a2a617e1558", 7),   // generation 3 (3.1.0): spec v3 senses only (no map id, no world coordinates)
         ["v10r18"] = ("121e42414f59f0b25dd993e15f0a484fbadf496b8fd595d82386f19c00556e19", 7),   // 3.1.18: v10 + PPO iterations auto14-auto18 (frozen copy of rl after auto18)
+        ["v11"] = ("50bdaa3fb9de35aea3e98b6923dadb5ffad70e6a1c3242fdeda1e29854685d76", 8),   // generation 3.2.0: spec 8 = spec v3 (own_pos zeroed) + typed, occlusion-aware H64 hearing (438 inputs)
         ["v9"] = ("V9_SHA256_PLACEHOLDER", 6),   // spec v2.4 = v2.3 + threat directions (inputs only), v7 recipe
         ["v8"] = ("019364731b776a73e8c1552095fe397dbe3ec08f78b37e09293e7b131fb729eb", 5),   // v7 + exact-weapon embedding with balanced weapon sampling
         ["v7"] = ("e7c5025180cd97fe074ba4f6c6404d7cb56439cf8a7524a95c4d4bb09844ecbc", 5),   // spec v2.3 (navigation + known angles), v4 recipe
@@ -82,12 +83,12 @@ public sealed class MlController : IDisposable
     // at emission); botml_strict_perception, applied to extractors built after a change (spawns, model loads)
     public bool StrictPerception { get; set; } = true;
     public double HearRadiusCap { get; set; }   // botml_hear_radius (0 = natural ranges)
-    public double HearMinVolume { get; set; }   // botml_hear_min_volume_dm in deathmatch (0 = off)
+    public double HearMinVolume { get; set; }   // botml_hear_min_volume_dm in deathmatch (0 = off); spec-8 bots ignore it (decision D8)
     public long SoundsHeard;                    // sounds stored by learned bots' extractors (telemetry)
     public string DisplayVersion => Primary?.DisplayVersion ?? ModelName;   // G.M.P from data/manifest_<id>.json (model/REGISTRY.md), else the id
     public int SpecVersion => Primary?.SpecVersion ?? 1;
     public int FeatureCount => FeatureCountFor(SpecVersion);
-    public static int FeatureCountFor(int specVersion) => specVersion == 7 ? FeatureExtractorV3.FeatureCount : specVersion == 6 ? FeatureExtractorV2.FeatureCountV24 : specVersion == 5 ? FeatureExtractorV2.FeatureCountV23 : specVersion == 3 ? FeatureExtractorV2.FeatureCountV21 : specVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
+    public static int FeatureCountFor(int specVersion) => specVersion == FeatureExtractorV3.SpecVersionHearing ? FeatureExtractorV3.FeatureCountHearing : specVersion == 7 ? FeatureExtractorV3.FeatureCount : specVersion == 6 ? FeatureExtractorV2.FeatureCountV24 : specVersion == 5 ? FeatureExtractorV2.FeatureCountV23 : specVersion == 3 ? FeatureExtractorV2.FeatureCountV21 : specVersion == 2 ? FeatureExtractorV2.FeatureCount : FeatureSpec.FeatureCount;
     private NavTables? navTables;
     private string navTablesMap = "";
     // spec v2.3: the current map's nav tables (data/nav/<map>.bin), reloaded on a map change
@@ -100,6 +101,7 @@ public sealed class MlController : IDisposable
     }
     // v2 inputs gathered from game events during the tick (cleared after extraction)
     private readonly List<int> firedUserIds = new();
+    private readonly List<int> firedSilencedUserIds = new();   // spec 8: weapon_fire events with silenced = true
     private readonly List<(int Attacker, int Victim, Vector3d Origin, bool Headshot)> deathEvents = new();
     private readonly Dictionary<int, Vector3d> activeSmokes = new(), activeFires = new();
     private readonly List<Vector3d> smokeList = new(), fireList = new();   // refreshed once per tick from the two maps
@@ -171,6 +173,19 @@ public sealed class MlController : IDisposable
     private static long PairKey(int firstId, int secondId) =>
         firstId < secondId ? ((long)firstId << 32) | (uint)secondId : ((long)secondId << 32) | (uint)firstId;
     private readonly Dictionary<int, (bool Head, bool Chest)> enemyLos = new();
+    // spec 8 occlusion: the eye-to-eye segments HearingTraceRequests asks for (audible emitters only), through headLosCache
+    private readonly List<int> hearingEmitters = new();
+    private readonly Dictionary<int, bool> hearingLos = new();
+    private readonly Func<int, bool> hearingLosLookup;
+    public long HearingTraces, HearingSharedTraces;        // engine traces / answers reused from the per-tick pair cache
+    public long HearingStopwatchTicks, HearingBotTicks;    // requests + occlusion traces + hearing step (rig check before going live)
+    public double HearingMillisecondsPerBotTick => HearingBotTicks == 0 ? double.NaN : HearingStopwatchTicks * 1000.0 / Stopwatch.Frequency / HearingBotTicks;
+    // Validation only, never a model input: the derived sound rules (pipeline/hearing_v64.py) counted over every player
+    // against the engine's player_footstep / weapon_reload / player_jump events. GOTV demos carry no per-step footstep
+    // events, so this is the only check of the running-footstep rule (model/PLAN-hearing-3.2.md section 7).
+    public long FootstepEvents, ReloadEvents, JumpEvents;
+    public long DerivedFootstepTicks, DerivedFootstepRuns, DerivedReloads, DerivedTakeoffs, DerivedHardLandings;
+    private readonly Dictionary<int, (bool Airborne, int Clip, int Item, double VelocityZ, bool Footstep)> derivedSoundState = new();
     private readonly List<ManagedBot> tickBots = new();
     private readonly double[] uniforms = new double[TierRuntime.TickUniforms];
     private readonly double[] yawLogits = new double[TierRuntime.YawBins], pitchLogits = new double[TierRuntime.PitchBins],
@@ -187,6 +202,7 @@ public sealed class MlController : IDisposable
         this.driverForSlot = driverForSlot;
         this.releaseSlot = releaseSlot;
         random = new Random(seed);
+        hearingLosLookup = emitter => hearingLos.TryGetValue(emitter, out bool clear) && clear;
     }
 
     // ---- loading ----
@@ -338,6 +354,7 @@ public sealed class MlController : IDisposable
             log.Write($"tier {parameters.Name}: reaction delay / crosshair offset are not ported to feature spec v2; slot {bot.Slot} runs without them");
         bot.Extractor = new FeatureExtractor(Spec!, FreeForAll);
         bot.ExtractorV2 = brain.SpecVersion >= 2 ? NewExtractorV2(bot, FreeForAll) : null;
+        if (brain.SpecVersion < 2) bot.ExtractorV3 = null;
         bot.PendingReset = true;
         Telemetry.Track(bot.Slot, TrackLabel(bot));
     }
@@ -379,7 +396,14 @@ public sealed class MlController : IDisposable
     }
 
     // v2 inputs: every player's shots (sounds), deaths (kill feed), smoke and fire volumes.
-    public void OnAnyFire(int userId) => firedUserIds.Add(userId);
+    public void OnAnyFire(int userId, bool silenced = false)
+    {
+        firedUserIds.Add(userId);
+        if (silenced) firedSilencedUserIds.Add(userId);
+    }
+    public void OnFootstepEvent() => FootstepEvents++;
+    public void OnReloadEvent() => ReloadEvents++;
+    public void OnJumpEvent() => JumpEvents++;
     public void OnDeathEvent(int attackerUserId, int victimUserId, Vector3d victimOrigin, bool headshot) =>
         deathEvents.Add((attackerUserId, victimUserId, victimOrigin, headshot));
     public void OnSmoke(int entityId, Vector3d centre, bool started) { if (started) activeSmokes[entityId] = centre; else activeSmokes.Remove(entityId); RefreshVolumeLists(); }
@@ -426,13 +450,14 @@ public sealed class MlController : IDisposable
         ResetLife(bot);
     }
 
-    // Spec 7 bots get a FeatureExtractorV3 whose strict v2.4 base doubles as ExtractorV2 (trace requests, hearing knobs).
+    // Spec 7 and 8 bots get a FeatureExtractorV3 (spec 8 with the H64 hearing block) whose strict v2.4 base doubles as
+    // ExtractorV2 (trace requests, hearing knobs).
     private FeatureExtractorV2 NewExtractorV2(ManagedBot bot, bool freeForAll)
     {
         int specVersion = bot.Brain?.SpecVersion ?? SpecVersion;
-        if (specVersion == FeatureExtractorV3.SpecVersion)
+        if (specVersion >= FeatureExtractorV3.SpecVersion)
         {
-            bot.ExtractorV3 = new FeatureExtractorV3(Spec!, freeForAll) { Nav = navTables };
+            bot.ExtractorV3 = new FeatureExtractorV3(Spec!, freeForAll, hearing: specVersion >= FeatureExtractorV3.SpecVersionHearing) { Nav = navTables };
             bot.VisionTicks = 0;
             return bot.ExtractorV3.Base;
         }
@@ -502,6 +527,7 @@ public sealed class MlController : IDisposable
         releasedWhileIdle = false;
         long start = Stopwatch.GetTimestamp();
         TakeSnapshots();
+        ObserveDerivedSounds();
 
         // Async: apply what the worker finished for the previous tick before extracting this tick's features.
         if (AsyncInference)
@@ -574,6 +600,7 @@ public sealed class MlController : IDisposable
         }
         spawnEventUserIds.Clear();
         firedUserIds.Clear();
+        firedSilencedUserIds.Clear();
         deathEvents.Clear();
         spawnedIds.Clear();
 
@@ -633,6 +660,49 @@ public sealed class MlController : IDisposable
             int clipSize = Spec!.MaxClip(own.ItemDefinitionIndex);
             Telemetry.OnAliveTick(track, nearEnemy, hiddenAligned, clipSize > 0 && own.ClipAmmo == 0);
         }
+    }
+
+    // Validation telemetry: the hearing_v64 footstep, takeoff, hard-landing and reload rules over every player this tick.
+    private void ObserveDerivedSounds()
+    {
+        foreach (var snapshot in allSnapshots)
+        {
+            if (!snapshot.Alive) { derivedSoundState.Remove(snapshot.PlayerId); continue; }
+            bool footstep = !snapshot.IsAirborne && HearingV64.PythonHypot(snapshot.Velocity.X, snapshot.Velocity.Y) >= HearingV64.FootstepMinSpeed
+                            && !snapshot.IsWalking && snapshot.DuckAmount < HearingV64.FootstepMaxDuck;
+            if (footstep) DerivedFootstepTicks++;
+            if (!spawnedIds.Contains(snapshot.PlayerId) && derivedSoundState.TryGetValue(snapshot.PlayerId, out var previous))
+            {
+                if (footstep && !previous.Footstep) DerivedFootstepRuns++;
+                if (snapshot.IsAirborne && !previous.Airborne) DerivedTakeoffs++;
+                if (previous.Airborne && !snapshot.IsAirborne && -previous.VelocityZ >= HearingV64.LandMinFallSpeed) DerivedHardLandings++;
+                if (snapshot.ItemDefinitionIndex == previous.Item && snapshot.ClipAmmo > previous.Clip) DerivedReloads++;
+            }
+            else if (footstep) DerivedFootstepRuns++;
+            derivedSoundState[snapshot.PlayerId] = (snapshot.IsAirborne, snapshot.ClipAmmo, snapshot.ItemDefinitionIndex, snapshot.Velocity.Z, footstep);
+        }
+    }
+
+    public string DescribeSoundValidation()
+    {
+        double runningSeconds = DerivedFootstepTicks / 64.0;
+        return $"footstep_events={FootstepEvents} derived_footstep_ticks={DerivedFootstepTicks} derived_footstep_runs={DerivedFootstepRuns} " +
+               $"footstep_events_per_running_s={(runningSeconds > 0 ? FootstepEvents / runningSeconds : double.NaN):F2} reload_events={ReloadEvents} derived_reloads={DerivedReloads} " +
+               $"jump_events={JumpEvents} derived_takeoffs={DerivedTakeoffs} derived_hard_landings={DerivedHardLandings}";
+    }
+
+    // Spec 8 occlusion: the eye-to-eye segment (the LOS head segment from either end), shared through the per-tick pair cache.
+    private bool EyeToEyeClear(PlayerSnapshot own, PlayerSnapshot emitter, CCSPlayerPawn pawn)
+    {
+        long pairKey = PairKey(own.PlayerId, emitter.PlayerId);
+        if (ShareHeadLos && headLosCache.TryGetValue(pairKey, out bool cached)) { HearingSharedTraces++; return cached; }
+        var start = own.Eye();
+        var end = emitter.Eye();
+        double length = (end - start).Length();
+        bool clear = (1.0 - TraceFraction(start, end, pawn)) * length <= FeatureSpec.LosToleranceUnits;
+        HearingTraces++;
+        if (ShareHeadLos) headLosCache[pairKey] = clear;
+        return clear;
     }
 
     private static (double Bearing, double Elevation) RelativeAngles(PlayerSnapshot own, PlayerSnapshot other)
@@ -761,6 +831,7 @@ public sealed class MlController : IDisposable
             tickInput.Deaths = deathEvents;
             tickInput.Smokes = smokeList;
             tickInput.Fires = fireList;
+            tickInput.FiredSilencedIds = firedSilencedUserIds;
         }
         if (botSpec >= 2)
         {
@@ -803,7 +874,7 @@ public sealed class MlController : IDisposable
         {
             bot.ExtractorV2 ??= NewExtractorV2(bot, FreeForAll);
             bot.ExtractorV2.HearRadiusCap = HearRadiusCap;
-            bot.ExtractorV2.HearMinVolume = HearMinVolume;
+            bot.ExtractorV2.HearMinVolume = bot.Brain!.SpecVersion >= FeatureExtractorV3.SpecVersionHearing ? 0.0 : HearMinVolume;   // D8: spec 8 hears as trained
             long storedBefore = bot.ExtractorV2.SoundsStored;
             if (bot.ExtractorV3 != null)
             {
@@ -811,7 +882,20 @@ public sealed class MlController : IDisposable
                 TraceVision(bot, own, pawn);
                 VisionStopwatchTicks += Stopwatch.GetTimestamp() - visionStart;
                 VisionBotTicks++;
-                bot.ExtractorV3.Step(tickInput, enemyLos, rayDistances, bot.VisionDistances, bot.Features);
+                if (bot.ExtractorV3.Hearing)
+                {
+                    long hearingStart = Stopwatch.GetTimestamp();
+                    bot.ExtractorV3.HearingTraceRequests(tickInput, hearingEmitters);
+                    hearingLos.Clear();
+                    foreach (int emitter in hearingEmitters)
+                        hearingLos[emitter] = snapshotsByUserId.TryGetValue(emitter, out var emitterSnapshot) && EyeToEyeClear(own, emitterSnapshot, pawn);
+                    HearingStopwatchTicks += Stopwatch.GetTimestamp() - hearingStart;
+                    long hearingStepBefore = bot.ExtractorV3.HearingStopwatchTicks;
+                    bot.ExtractorV3.Step(tickInput, enemyLos, rayDistances, bot.VisionDistances, bot.Features, hearingLosLookup);
+                    HearingStopwatchTicks += bot.ExtractorV3.HearingStopwatchTicks - hearingStepBefore;
+                    HearingBotTicks++;
+                }
+                else bot.ExtractorV3.Step(tickInput, enemyLos, rayDistances, bot.VisionDistances, bot.Features);
             }
             else bot.ExtractorV2.Step(tickInput, enemyLos, rayDistances, bot.Features);
             SoundsHeard += bot.ExtractorV2.SoundsStored - storedBefore;
@@ -885,7 +969,7 @@ public sealed class MlController : IDisposable
             job.BotKeys.Add((bot.Slot, bot.LifeSerial));
             for (int index = 0; index < slot.FeatureCount; index++)
                 job.Features[botIndex * slot.FeatureCount + index] = (float)bot.Perceived[index];
-            job.MapIds[botIndex] = slot.SpecVersion == FeatureExtractorV3.SpecVersion ? FeatureSpec.UnknownMapId : MapId;   // spec v3: no map identity
+            job.MapIds[botIndex] = slot.SpecVersion >= FeatureExtractorV3.SpecVersion ? FeatureSpec.UnknownMapId : MapId;   // spec v3 and 8: no map identity
             job.Intent[botIndex] = (float)bot.Tier!.Intent;
             bot.Tier.FillPreviousAction(job.PreviousAction.AsSpan(botIndex * PolicyModel.PreviousActionSize, PolicyModel.PreviousActionSize));
             job.AnchorScale[botIndex] = (float)bot.Tier.Parameters.AimAnchorScale;
@@ -1041,5 +1125,5 @@ public sealed class MlController : IDisposable
 
     public string DescribeCosts() =>
         $"ml_tick[{TickCost.DescribeWindowAndReset()}] features[{FeatureCost.DescribeWindowAndReset()}] inference[{InferenceCost.DescribeWindowAndReset()}] " +
-        $"traces={TracesThisWindow} shared_head_traces={SharedHeadTraces} ray_stride={RayStride} late_ticks={LateTicks} degrade_events={DegradeEvents} stall_events={StallEvents} inference_errors={InferenceErrors}";
+        $"traces={TracesThisWindow} shared_head_traces={SharedHeadTraces} hearing_traces={HearingTraces} hearing_shared={HearingSharedTraces} ray_stride={RayStride} late_ticks={LateTicks} degrade_events={DegradeEvents} stall_events={StallEvents} inference_errors={InferenceErrors}";
 }

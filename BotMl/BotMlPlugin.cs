@@ -43,7 +43,7 @@ namespace BotMl;
 public sealed class BotMlPlugin : BasePlugin
 {
     public override string ModuleName => "BotMl";
-    public override string ModuleVersion => "0.4.1";
+    public override string ModuleVersion => "0.5.0";
     public override string ModuleAuthor => "cs2-botml";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");
@@ -95,7 +95,7 @@ public sealed class BotMlPlugin : BasePlugin
     public FakeConVar<int> MlEnabledCvar = new("botml_ml", "learned-bot control on (1) or off (0)", 1);
     public FakeConVar<int> StrictPerceptionCvar = new("botml_strict_perception", "learned bots get no hidden-player information (kill feed without unseen positions, sounds only when audible when made)", 1);
     public FakeConVar<int> HearRadiusCvar = new("botml_hear_radius", "learned bots drop sounds farther than this (units; 0 = natural game ranges)", 0);
-    public FakeConVar<float> HearMinVolumeDmCvar = new("botml_hear_min_volume_dm", "deathmatch: learned bots drop sounds whose perceived volume (type loudness x distance falloff) is below this (0 = off)", 0.2f);
+    public FakeConVar<float> HearMinVolumeDmCvar = new("botml_hear_min_volume_dm", "deathmatch: learned bots drop sounds whose perceived volume (type loudness x distance falloff) is below this (0 = off; spec-8 models ignore it and hear as trained)", 0.2f);
     public FakeConVar<int> DmLoadoutCvar = new("botml_dm_loadout", "deathmatch: learned bots get a primary + secondary drawn from the pros' weapon time per map and side at each spawn", 1);
     public FakeConVar<int> PrefixModelCvar = new("botml_prefix_model", "show the loaded model in the tag, e.g. [AI v4] Pro (1)", 1);
     public FakeConVar<float> TickBudgetCvar = new("botml_tick_budget_ms", "game-thread ML cost per tick that counts as over budget (64 ticks in a row degrade one bot)", 2.0f);
@@ -191,7 +191,7 @@ public sealed class BotMlPlugin : BasePlugin
         RegisterEventHandler<EventWeaponFire>((gameEvent, _) =>
         {
             var shooter = gameEvent.Userid;
-            if (shooter != null && shooter.IsValid && shooter.UserId is int shooterUserId) ml?.OnAnyFire(shooterUserId);
+            if (shooter != null && shooter.IsValid && shooter.UserId is int shooterUserId) ml?.OnAnyFire(shooterUserId, gameEvent.Silenced);
             if (shooter == null || !shooter.IsValid || !shooter.IsBot) return HookResult.Continue;
             weaponFireEvents++;
             scenario?.OnFire(shooter.Slot);
@@ -206,9 +206,13 @@ public sealed class BotMlPlugin : BasePlugin
             }
             return HookResult.Continue;
         });
+        // validation only (derived footstep / reload / jump rules vs the engine's events; never a model input)
+        RegisterEventHandler<EventPlayerFootstep>((_, _) => { ml?.OnFootstepEvent(); return HookResult.Continue; });
+        RegisterEventHandler<EventWeaponReload>((_, _) => { ml?.OnReloadEvent(); return HookResult.Continue; });
         RegisterEventHandler<EventPlayerJump>((gameEvent, _) =>
         {
             var jumper = gameEvent.Userid;
+            ml?.OnJumpEvent();
             if (jumper == null || !jumper.IsValid || !jumper.IsBot) return HookResult.Continue;
             jumpEvents++;
             selfTest?.OnJump(jumper.Slot);
@@ -973,6 +977,8 @@ public sealed class BotMlPlugin : BasePlugin
                 $"hooks={ml.HooksStatus} model_sha256={ml.Model?.Sha256 ?? "none"} tiers={ml.TierTableVersion} " +
                 $"inference={(ml.AsyncInference ? "async" : "sync")} threads={ml.IntraOpThreads} tick_ms_p50={ml.StatusP50:F3} tick_ms_p99={ml.StatusP99:F3} " +
                 $"vision_ms_per_bot_tick={ml.VisionMillisecondsPerBotTick:F4} vision_traces={ml.VisionTraces} vision_reused={ml.VisionReused} " +
+                $"hearing_ms_per_bot_tick={ml.HearingMillisecondsPerBotTick:F4} hearing_traces={ml.HearingTraces} hearing_shared={ml.HearingSharedTraces} hearing_bot_ticks={ml.HearingBotTicks} " +
+                $"sound_validation[{ml.DescribeSoundValidation()}] " +
                 $"tick_total[{ml.TickCost.DescribeTotals()}] late_ticks={ml.LateTicks} degrade_events={ml.DegradeEvents} stall_events={ml.StallEvents} tick_exceptions={tickExceptions} faulted={mlFaulted} quota_repairs={quotaRepairs} hibernate_repairs={hibernateRepairs} welcome_lines={welcomeLinesShown} rebalance_kicks={rebalanceKicks} " +
                 $"mix=\"{MixCvar.Value}\" mix_counts=\"{MixCountsCvar.Value}\" targets={string.Join(",", tierTargets)} mix_error=\"{mixError}\" {DescribeTierCounts()}");
         Log(DescribeRules());
@@ -1017,6 +1023,15 @@ public sealed class BotMlPlugin : BasePlugin
                 ["vision_ms_per_bot_tick"] = ml != null && !double.IsNaN(ml.VisionMillisecondsPerBotTick) ? Math.Round(ml.VisionMillisecondsPerBotTick, 4) : null,
                 ["vision_traces"] = ml?.VisionTraces ?? 0,
                 ["vision_reused"] = ml?.VisionReused ?? 0,
+                ["hearing_ms_per_bot_tick"] = ml != null && !double.IsNaN(ml.HearingMillisecondsPerBotTick) ? Math.Round(ml.HearingMillisecondsPerBotTick, 4) : null,
+                ["hearing_traces"] = ml?.HearingTraces ?? 0,
+                ["hearing_shared_traces"] = ml?.HearingSharedTraces ?? 0,
+                ["sound_validation"] = ml == null ? null : new Dictionary<string, long>
+                {
+                    ["footstep_events"] = ml.FootstepEvents, ["derived_footstep_ticks"] = ml.DerivedFootstepTicks, ["derived_footstep_runs"] = ml.DerivedFootstepRuns,
+                    ["reload_events"] = ml.ReloadEvents, ["derived_reloads"] = ml.DerivedReloads,
+                    ["jump_events"] = ml.JumpEvents, ["derived_takeoffs"] = ml.DerivedTakeoffs, ["derived_hard_landings"] = ml.DerivedHardLandings,
+                },
                 ["bots_per_tier"] = counts,
                 ["tier_targets"] = new Dictionary<string, int> { ["pro"] = tierTargets[0], ["25k"] = tierTargets[1], ["20k"] = tierTargets[2], ["avg"] = tierTargets[3] },
                 ["degrade_events"] = ml?.DegradeEvents ?? 0,

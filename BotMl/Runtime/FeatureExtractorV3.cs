@@ -7,6 +7,9 @@ namespace BotMl.Runtime;
 //   [194, 196)  crosshair on a visible enemy's head / body
 //   [196, 227)  foveated depth vision (VisionV3), smoke clouds stop the rays
 //   [227, 374)  egocentric radar 7 x 7 x (walkable, teammates, remembered or spotted enemies faded by age)
+// Spec 8 (generation 3.2.0, Hearing = true, 438 floats; golden: spec/golden/features_v64_golden.json): the 374 spec-7 floats
+// with own_pos_x/y/z (26-28) zeroed, followed by the H64 hearing block [374, 438) of HearingV64, quantised to u8 and
+// de-quantised exactly as the training loader reads cache/packed_v3/hearing_v64.u8.
 public sealed class FeatureExtractorV3
 {
     public const int SpecVersion = 7;
@@ -16,29 +19,53 @@ public sealed class FeatureExtractorV3
     public const int RadarSize = 7, RadarChannels = 3;
     public const double RadarCellUnits = 320.0, CrosshairHeadDegrees = 1.5, CrosshairBodyDegrees = 3.0;
     public const int FeatureCount = RadarBase + RadarSize * RadarSize * RadarChannels;   // 374
+    public const int SpecVersionHearing = 8;
+    public const int HearingBase = FeatureCount, FeatureCountHearing = HearingBase + HearingV64.HearingCount;   // 438
+    public const int MaxFeatureCount = FeatureCountHearing;   // buffer size for any spec 1-8 vector
+    public static readonly int[] OwnPositionColumns = { 26, 27, 28 };
 
     public FeatureExtractorV2 Base { get; }
     public NavTables? Nav { get => Base.Nav; set => Base.Nav = value; }
     public bool FreeForAll => Base.FreeForAll;
+    public bool Hearing => HearingBlock != null;
+    public HearingV64? HearingBlock { get; }
+    public int Count => Hearing ? FeatureCountHearing : FeatureCount;
+    public readonly double[] LastHearingRaw = new double[HearingV64.HearingCount];        // spec 8: the 64 floats before quantisation
+    public readonly byte[] LastHearingQuantised = new byte[HearingV64.HearingCount];     // spec 8: their u8 codes
+    public long HearingStopwatchTicks { get; private set; }                              // spec 8: time spent in the hearing step
+    private Func<int, bool>? isVisibleNow;
+    private IReadOnlyDictionary<int, (bool Head, bool Chest)>? headLosSource;
+    private Func<int, bool>? headLineOfSight;
     private Vector3d? previousVelocity;
     private readonly double[] directions = new double[VisionRays * 3];
     private readonly List<PlayerSnapshot> teammates = new();
 
-    public FeatureExtractorV3(FeatureSpec spec, bool freeForAll)
+    public FeatureExtractorV3(FeatureSpec spec, bool freeForAll, bool hearing = false)
     {
         if (VisionV3.RayCount != VisionRays) throw new InvalidOperationException("vision ray table changed");
         Base = new FeatureExtractorV2(spec, freeForAll, threatFeatures: true, navFeatures: true) { StrictPerception = true };
+        if (hearing) HearingBlock = new HearingV64(spec, freeForAll);
     }
 
     public void Reset()
     {
         Base.Reset();
+        HearingBlock?.Reset();
         previousVelocity = null;
     }
 
+    // Spec 8: emitter ids whose eye-to-eye occlusion Step will read this tick (audible emitters only; none without hearing).
+    public void HearingTraceRequests(TickInput tickInput, List<int> emitters)
+    {
+        if (HearingBlock != null) HearingBlock.TraceRequests(tickInput, emitters);
+        else emitters.Clear();
+    }
+
     // visionDistances: raw world-geometry hit distances per VisionV3 ray (SolidBrushOnly; smoke is applied here).
+    // soundLos (spec 8): emitter id -> eye-to-eye segment clear, read only for HearingTraceRequests(tickInput); null = the head
+    // LOS answers in enemyLos (the offline rule: occlusion = not los_head).
     public void Step(TickInput tickInput, IReadOnlyDictionary<int, (bool Head, bool Chest)> enemyLos, double[] rayHitDistances,
-                     double[] visionDistances, float[] features)
+                     double[] visionDistances, float[] features, Func<int, bool>? soundLos = null)
     {
         var own = tickInput.Own;
         Base.Step(tickInput, enemyLos, rayHitDistances, features);
@@ -67,6 +94,23 @@ public sealed class FeatureExtractorV3
             foreach (var other in tickInput.Others)
                 if (other.Alive && other.PlayerId != own.PlayerId && other.Team == own.Team) teammates.Add(other);
         Radar(own, forwardX, forwardY, rightX, rightY, tickInput.Tick, features);
+        if (HearingBlock == null) return;
+        long hearingStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        foreach (int column in OwnPositionColumns) features[column] = 0f;   // spec 8: no world coordinates (decision D9)
+        isVisibleNow ??= Base.IsVisibleNow;
+        if (soundLos == null)
+        {
+            headLosSource = enemyLos;
+            headLineOfSight ??= emitter => headLosSource!.TryGetValue(emitter, out var los) && los.Head;
+        }
+        HearingBlock.Step(tickInput, soundLos ?? headLineOfSight!, isVisibleNow, LastHearingRaw);
+        for (int column = 0; column < HearingV64.HearingCount; column++)
+        {
+            byte quantised = HearingV64.Quantise(column, LastHearingRaw[column]);
+            LastHearingQuantised[column] = quantised;
+            features[HearingBase + column] = HearingV64.Dequantise(column, quantised);
+        }
+        HearingStopwatchTicks += System.Diagnostics.Stopwatch.GetTimestamp() - hearingStart;
     }
 
     private static void CrosshairSense(float[] features)

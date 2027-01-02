@@ -59,6 +59,7 @@ public sealed class TickInput
     public List<Vector3d> Smokes = new();                                                    // v2: active smoke centres
     public List<Vector3d> Fires = new();                                                     // v2: active molotov centres
     public List<int> HitsOnOwn = new();                                                      // v2.1: attackers of hits on own this tick
+    public List<int> FiredSilencedIds = new();                                               // spec 8: weapon_fire with silenced = true this tick
 }
 
 public struct EnemySegment
