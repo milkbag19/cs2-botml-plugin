@@ -43,7 +43,7 @@ namespace MilkNet;
 public sealed class MilkNetPlugin : BasePlugin
 {
     public override string ModuleName => "MilkNet";
-    public override string ModuleVersion => "0.6.0";
+    public override string ModuleVersion => "0.6.1";
     public override string ModuleAuthor => "milknet";
 
     private static readonly PluginCapability<IBotControllerApi> BotControllerCapability = new("botcontroller:api");

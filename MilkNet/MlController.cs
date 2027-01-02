@@ -77,6 +77,7 @@ public sealed class MlController : IDisposable
         ["v7"] = ("e7c5025180cd97fe074ba4f6c6404d7cb56439cf8a7524a95c4d4bb09844ecbc", 5),   // spec v2.3 (navigation + known angles), v4 recipe
         ["v6"] = ("0da24d529845120567e9425888f130f043282a54a2b44786fc97d8458bc375b6", 3),   // spec v2.1 (threat directions) + DART + spray + threat weighting, 204 demos
         ["v5"] = ("6345e400d55c41b892e2dd434b9240ae8dd0495b8ee4507634fdcc33ffd7c626", 2),   // v4 recipe + spray weighting, 204 demos
+        ["v11r51"] = ("06f0a5733016cb90b0a7430e3b3cf260f04f90aaa5afe49cd79947f2fcd64130", 8),   // 3.2.51: v11 + PPO iterations auto43-auto51 (deployed live by ops/deploy_live.sh)
     };
     public string ModelName { get; set; } = "v2";
     // no hidden-player information for any spec-2.x model (kill feed without unseen positions, sounds only when audible
